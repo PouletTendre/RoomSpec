@@ -1099,6 +1099,697 @@ function computeUsableArea(plan) {
   return Math.max(0, Math.round(W * H - excludedArea));
 }
 
+// === src/validator.js ===
+const _valValidRotations = Object.freeze([0, 90, 180, 270]);
+
+const _valRuleMeta = Object.freeze({
+  missing_furniture: { severity: 'error', penalty: 25, title: 'Meuble manquant' },
+  duplicate_furniture: { severity: 'error', penalty: 25, title: 'Meuble dupliqué' },
+  unknown_furniture: { severity: 'error', penalty: 20, title: 'Meuble inconnu' },
+  invalid_rotation: { severity: 'error', penalty: 20, title: 'Rotation interdite' },
+  face_avant_mismatch: { severity: 'error', penalty: 15, title: 'Face avant incohérente' },
+  out_of_bounds: { severity: 'error', penalty: 25, title: 'Sortie de pièce' },
+  solid_collision: { severity: 'error', penalty: 25, title: 'Collision solide' },
+  forbidden_zone_collision: { severity: 'error', penalty: 25, title: 'Collision zone interdite' },
+  fixed_body_collision: { severity: 'error', penalty: 25, title: 'Collision élément fixe' },
+  door_swing_collision: { severity: 'error', penalty: 25, title: 'Collision débattement' },
+  thermal_margin_collision: { severity: 'error', penalty: 20, title: 'Collision marge thermique' },
+  front_margin_blocked: { severity: 'error', penalty: 18, title: 'Marge avant bloquée' },
+  front_margin_overlap: { severity: 'warning', penalty: 5, title: 'Chevauchement marges avant' },
+  front_margin_swing_overlap: { severity: 'warning', penalty: 6, title: 'Marge avant dans débattement' },
+  window_obstruction: { severity: 'warning', penalty: 8, title: 'Obstruction fenêtre' },
+  semi_fixed_blocked: { severity: 'warning', penalty: 8, title: 'Élément semi-fixe bloqué' },
+  narrow_passage: { severity: 'warning', penalty: 6, title: 'Passage étroit' },
+});
+
+function _valMakeIssue(code, message, extra = {}) {
+  const meta = _valRuleMeta[code];
+  return {
+    code,
+    severity: meta.severity,
+    message,
+    ...extra,
+  };
+}
+
+function _valFindBestSwingHit(rect, swingDisks) {
+  let best = null;
+  for (const qd of swingDisks) {
+    const hit = intersectRectQuarterDisk(rect, qd);
+    if (!hit) continue;
+    if (!best || hit.overlapCm > best.overlapCm) {
+      const boxHit = intersectRects(rect, qd.box);
+      best = {
+        overlapCm: hit.overlapCm,
+        rect: boxHit ? boxHit.rect : { ...qd.box },
+        disk: { cx: qd.cx, cy: qd.cy, r: qd.r },
+      };
+    }
+  }
+  return best;
+}
+
+function _valCheckRoomBounds(rect, piece) {
+  const W = piece.largeur;
+  const H = piece.profondeur;
+  const sides = [];
+  let maxOverflow = 0;
+
+  if (rect.x < 0) {
+    sides.push('ouest');
+    maxOverflow = Math.max(maxOverflow, -rect.x);
+  }
+  if (rect.y < 0) {
+    sides.push('nord');
+    maxOverflow = Math.max(maxOverflow, -rect.y);
+  }
+  if (rect.x + rect.w > W) {
+    sides.push('est');
+    maxOverflow = Math.max(maxOverflow, rect.x + rect.w - W);
+  }
+  if (rect.y + rect.h > H) {
+    sides.push('sud');
+    maxOverflow = Math.max(maxOverflow, rect.y + rect.h - H);
+  }
+
+  if (sides.length === 0) return null;
+  return {
+    sides,
+    overlapCm: Math.max(1, Math.round(maxOverflow)),
+    rect: { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
+  };
+}
+
+function _valLongestUnoccludedSpan(baseStart, baseEnd, occluders) {
+  if (baseEnd - baseStart < 10) return null;
+  const clipped = [];
+  for (const [s, e] of occluders) {
+    if (e > baseStart && s < baseEnd) {
+      clipped.push([Math.max(baseStart, s), Math.min(baseEnd, e)]);
+    }
+  }
+  clipped.sort((a, b) => a[0] - b[0]);
+
+  let cursor = baseStart;
+  let best = null;
+  for (const [s, e] of clipped) {
+    if (s > cursor && s - cursor >= 10) {
+      if (!best || s - cursor > best[1] - best[0]) {
+        best = [cursor, s];
+      }
+    }
+    if (e > cursor) cursor = e;
+  }
+  if (baseEnd - cursor >= 10) {
+    if (!best || baseEnd - cursor > best[1] - best[0]) {
+      best = [cursor, baseEnd];
+    }
+  }
+  return best;
+}
+
+function _valCollectWallPassages(solid, piece, staticObstacles) {
+  const W = piece.largeur;
+  const H = piece.profondeur;
+  const results = [];
+
+  if (solid.x >= 5 && solid.x < 70) {
+    const occluders = [];
+    for (const obs of staticObstacles) {
+      if (obs.x < solid.x && obs.x + obs.w > 0) {
+        occluders.push([obs.y, obs.y + obs.h]);
+      }
+    }
+    const span = _valLongestUnoccludedSpan(Math.max(0, solid.y), Math.min(H, solid.y + solid.h), occluders);
+    if (span) {
+      const gap = measureGap(solid, { x: 0, y: span[0], w: 0, h: span[1] - span[0] });
+      if (gap) results.push({ targetId: 'mur_ouest', gap });
+    }
+  }
+
+  const rightDist = W - (solid.x + solid.w);
+  if (rightDist >= 5 && rightDist < 70) {
+    const occluders = [];
+    for (const obs of staticObstacles) {
+      if (obs.x < W && obs.x + obs.w > solid.x + solid.w) {
+        occluders.push([obs.y, obs.y + obs.h]);
+      }
+    }
+    const span = _valLongestUnoccludedSpan(Math.max(0, solid.y), Math.min(H, solid.y + solid.h), occluders);
+    if (span) {
+      const gap = measureGap(solid, { x: W, y: span[0], w: 0, h: span[1] - span[0] });
+      if (gap) results.push({ targetId: 'mur_est', gap });
+    }
+  }
+
+  if (solid.y >= 5 && solid.y < 70) {
+    const occluders = [];
+    for (const obs of staticObstacles) {
+      if (obs.y < solid.y && obs.y + obs.h > 0) {
+        occluders.push([obs.x, obs.x + obs.w]);
+      }
+    }
+    const span = _valLongestUnoccludedSpan(Math.max(0, solid.x), Math.min(W, solid.x + solid.w), occluders);
+    if (span) {
+      const gap = measureGap(solid, { x: span[0], y: 0, w: span[1] - span[0], h: 0 });
+      if (gap) results.push({ targetId: 'mur_nord', gap });
+    }
+  }
+
+  const bottomDist = H - (solid.y + solid.h);
+  if (bottomDist >= 5 && bottomDist < 70) {
+    const occluders = [];
+    for (const obs of staticObstacles) {
+      if (obs.y < H && obs.y + obs.h > solid.y + solid.h) {
+        occluders.push([obs.x, obs.x + obs.w]);
+      }
+    }
+    const span = _valLongestUnoccludedSpan(Math.max(0, solid.x), Math.min(W, solid.x + solid.w), occluders);
+    if (span) {
+      const gap = measureGap(solid, { x: span[0], y: H, w: span[1] - span[0], h: 0 });
+      if (gap) results.push({ targetId: 'mur_sud', gap });
+    }
+  }
+
+  return results;
+}
+
+function _valFinalizeReport(errors, warnings, metrics) {
+  const issues = [...errors, ...warnings];
+  const scoreBreakdown = [];
+  let penaltySum = 0;
+
+  for (let i = 0; i < issues.length; i++) {
+    const issue = issues[i];
+    const meta = _valRuleMeta[issue.code];
+    const penalty = meta ? meta.penalty : 0;
+    penaltySum += penalty;
+    const context = issue.furnitureId
+      ? (issue.targetId ? `${issue.furnitureId} ↔ ${issue.targetId}` : issue.furnitureId)
+      : '';
+    const label = context ? `${meta.title} (${context})` : meta.title;
+    scoreBreakdown.push({
+      code: issue.code,
+      label,
+      delta: -penalty,
+      issueIndex: i,
+    });
+  }
+
+  const errorCount = errors.length;
+  const warningCount = warnings.length;
+  const rawScore = Math.max(0, Math.min(100, 100 - penaltySum));
+  const score = errorCount > 0 ? Math.min(49, rawScore) : rawScore;
+  const status = errorCount > 0
+    ? 'invalide'
+    : (warningCount > 0 ? 'avertissements' : 'valide');
+
+  return {
+    status,
+    score,
+    scoreBreakdown,
+    errorCount,
+    warningCount,
+    issues,
+    metrics,
+  };
+}
+
+function validateVariant(plan, variant) {
+  const safePlan = plan || {};
+  const piece = safePlan.piece || { largeur: 0, profondeur: 0 };
+  const zonesList = Array.isArray(safePlan.zones_interdites) ? safePlan.zones_interdites : [];
+  const fixesList = Array.isArray(safePlan.fixes) ? safePlan.fixes : [];
+  const semiFixesList = Array.isArray(safePlan.semi_fixes) ? safePlan.semi_fixes : [];
+  const catalogList = Array.isArray(safePlan.meubles) ? safePlan.meubles : [];
+  const placements = Array.isArray(variant?.placements) ? variant.placements : [];
+
+  const errors = [];
+  const warnings = [];
+
+  const catalogById = new Map();
+  for (const meuble of catalogList) {
+    if (meuble && meuble.id) {
+      catalogById.set(meuble.id, meuble);
+    }
+  }
+
+  const seenIds = new Set();
+  const placed = [];
+
+  for (const placement of placements) {
+    if (!placement || typeof placement.id !== 'string' || placement.id === '') continue;
+    const id = placement.id;
+
+    if (seenIds.has(id)) {
+      errors.push(
+        _valMakeIssue(
+          'duplicate_furniture',
+          `Meuble « ${id} » présent plusieurs fois dans les placements.`,
+          { furnitureId: id }
+        )
+      );
+      continue;
+    }
+    seenIds.add(id);
+
+    const meuble = catalogById.get(id);
+    if (!meuble) {
+      errors.push(
+        _valMakeIssue(
+          'unknown_furniture',
+          `Meuble inconnu « ${id} » absent du catalogue.`,
+          { furnitureId: id }
+        )
+      );
+      continue;
+    }
+
+    const allowedRotations = Array.isArray(meuble.rotations) && meuble.rotations.length > 0
+      ? meuble.rotations
+      : _valValidRotations;
+    const isCanonicalRotation = Object.prototype.hasOwnProperty.call(
+      CANONICAL_FACE_AVANT,
+      placement.rotation
+    );
+    const isAllowedRotation = isCanonicalRotation && allowedRotations.includes(placement.rotation);
+
+    if (!isAllowedRotation) {
+      errors.push(
+        _valMakeIssue(
+          'invalid_rotation',
+          `Rotation ${placement.rotation}° non autorisée pour « ${id} » (autorisées : ${allowedRotations.join(', ')}°).`,
+          { furnitureId: id }
+        )
+      );
+      if (!isCanonicalRotation) {
+        continue;
+      }
+    }
+
+    const boxes = getFurnitureBoxes(meuble, placement);
+    if (placement.face_avant !== boxes.expectedFaceAvant) {
+      errors.push(
+        _valMakeIssue(
+          'face_avant_mismatch',
+          `Incohérence face_avant pour « ${id} » : reçu « ${placement.face_avant ?? 'aucune'} », attendu « ${boxes.expectedFaceAvant} » pour rotation ${placement.rotation}°.`,
+          { furnitureId: id }
+        )
+      );
+    }
+
+    placed.push({ meuble, placement, ...boxes });
+  }
+
+  for (const [id] of catalogById) {
+    if (!seenIds.has(id)) {
+      errors.push(
+        _valMakeIssue(
+          'missing_furniture',
+          `Meuble du catalogue « ${id} » manquant dans les placements.`,
+          { furnitureId: id }
+        )
+      );
+    }
+  }
+
+  const zones = zonesList.map((z) => ({
+    zone: z,
+    rect: { x: z.x, y: z.y, w: z.largeur, h: z.profondeur },
+  }));
+  const fixedItems = fixesList.map((fix) => ({
+    fix,
+    geom: getFixedGeometry(piece, fix),
+  }));
+  const semiFixedItems = semiFixesList
+    .filter((sf) => sf && !sf.deplacable && sf.type !== 'plafonnier')
+    .map((sf) => ({
+      sf,
+      geom: getSemiFixedGeometry(piece, sf),
+    }))
+    .filter(({ geom }) => !geom.isCeiling);
+
+  const staticObstacles = [];
+  for (const { rect } of zones) {
+    staticObstacles.push(rect);
+  }
+  for (const { geom } of fixedItems) {
+    if (geom.bodyRect) {
+      staticObstacles.push(geom.bodyRect);
+    }
+  }
+
+  let minGapCm = null;
+  const recordPassage = (furnitureId, targetId, targetLabel, gap) => {
+    minGapCm = minGapCm === null ? gap.distanceCm : Math.min(minGapCm, gap.distanceCm);
+    warnings.push(
+      _valMakeIssue(
+        'narrow_passage',
+        `Passage étroit de ${gap.distanceCm} cm entre « ${furnitureId} » et ${targetLabel} (< 70 cm).`,
+        {
+          furnitureId,
+          targetId,
+          distanceCm: gap.distanceCm,
+          segment: gap.segment,
+        }
+      )
+    );
+  };
+
+  for (const item of placed) {
+    const { meuble, solid, frontMargin } = item;
+    const id = meuble.id;
+    const hauteur = typeof meuble.hauteur === 'number' && Number.isFinite(meuble.hauteur)
+      ? meuble.hauteur
+      : 75;
+
+    const boundsErr = _valCheckRoomBounds(solid, piece);
+    if (boundsErr) {
+      errors.push(
+        _valMakeIssue(
+          'out_of_bounds',
+          `« ${id} » dépasse de ${boundsErr.overlapCm} cm hors de la pièce (côté ${boundsErr.sides.join(', ')}).`,
+          { furnitureId: id, overlapCm: boundsErr.overlapCm, rect: boundsErr.rect }
+        )
+      );
+    }
+
+    if (frontMargin) {
+      const fmBounds = _valCheckRoomBounds(frontMargin, piece);
+      if (fmBounds) {
+        errors.push(
+          _valMakeIssue(
+            'front_margin_blocked',
+            `La marge avant de « ${id} » sort de la pièce de ${fmBounds.overlapCm} cm (côté ${fmBounds.sides.join(', ')}).`,
+            { furnitureId: id, targetId: 'piece', overlapCm: fmBounds.overlapCm, rect: fmBounds.rect }
+          )
+        );
+      }
+    }
+
+    for (const { zone, rect } of zones) {
+      const hit = intersectRects(solid, rect);
+      if (hit) {
+        errors.push(
+          _valMakeIssue(
+            'forbidden_zone_collision',
+            `« ${id} » empiète de ${hit.overlapCm} cm sur la zone interdite « ${zone.id} ».`,
+            { furnitureId: id, targetId: zone.id, overlapCm: hit.overlapCm, rect: hit.rect }
+          )
+        );
+      }
+
+      if (frontMargin) {
+        const fmHit = intersectRects(frontMargin, rect);
+        if (fmHit) {
+          errors.push(
+            _valMakeIssue(
+              'front_margin_blocked',
+              `La marge avant de « ${id} » est bloquée de ${fmHit.overlapCm} cm par la zone interdite « ${zone.id} ».`,
+              { furnitureId: id, targetId: zone.id, overlapCm: fmHit.overlapCm, rect: fmHit.rect }
+            )
+          );
+        }
+      }
+
+      if (!meuble.au_sol) {
+        const gap = measureGap(solid, rect);
+        if (gap) {
+          recordPassage(id, zone.id, `« ${zone.id} »`, gap);
+        }
+      }
+    }
+
+    for (const { fix, geom } of fixedItems) {
+      if (geom.bodyRect) {
+        const hit = intersectRects(solid, geom.bodyRect);
+        if (hit) {
+          errors.push(
+            _valMakeIssue(
+              'fixed_body_collision',
+              `« ${id} » empiète de ${hit.overlapCm} cm sur l’élément fixe « ${fix.id} ».`,
+              { furnitureId: id, targetId: fix.id, overlapCm: hit.overlapCm, rect: hit.rect }
+            )
+          );
+        }
+
+        if (frontMargin) {
+          const fmHit = intersectRects(frontMargin, geom.bodyRect);
+          if (fmHit) {
+            errors.push(
+              _valMakeIssue(
+                'front_margin_blocked',
+                `La marge avant de « ${id} » est bloquée de ${fmHit.overlapCm} cm par l’élément fixe « ${fix.id} ».`,
+                { furnitureId: id, targetId: fix.id, overlapCm: fmHit.overlapCm, rect: fmHit.rect }
+              )
+            );
+          }
+        }
+
+        if (!meuble.au_sol) {
+          const gap = measureGap(solid, geom.bodyRect);
+          if (gap) {
+            recordPassage(id, fix.id, `« ${fix.id} »`, gap);
+          }
+        }
+      }
+
+      if (fix.type === 'radiateur' && geom.thermalRect) {
+        const hit = intersectRects(solid, geom.thermalRect);
+        if (hit) {
+          errors.push(
+            _valMakeIssue(
+              'thermal_margin_collision',
+              `« ${id} » empiète de ${hit.overlapCm} cm sur la marge thermique de « ${fix.id} ».`,
+              { furnitureId: id, targetId: fix.id, overlapCm: hit.overlapCm, rect: hit.rect }
+            )
+          );
+        }
+      }
+
+      const allege = typeof fix.allege === 'number' && Number.isFinite(fix.allege)
+        ? fix.allege
+        : 0;
+      const blocksSwing = fix.type === 'porte' || (fix.type === 'fenetre' && hauteur > allege);
+
+      let hitSwing = false;
+      if (blocksSwing && geom.swingDisks.length > 0) {
+        const swingHit = _valFindBestSwingHit(solid, geom.swingDisks);
+        if (swingHit) {
+          hitSwing = true;
+          errors.push(
+            _valMakeIssue(
+              'door_swing_collision',
+              `« ${id} » empiète de ${swingHit.overlapCm} cm sur le débattement intérieur de « ${fix.id} ».`,
+              {
+                furnitureId: id,
+                targetId: fix.id,
+                overlapCm: swingHit.overlapCm,
+                rect: swingHit.rect,
+                disk: swingHit.disk,
+              }
+            )
+          );
+        }
+
+        if (frontMargin) {
+          const fmSwingHit = _valFindBestSwingHit(frontMargin, geom.swingDisks);
+          if (fmSwingHit) {
+            warnings.push(
+              _valMakeIssue(
+                'front_margin_swing_overlap',
+                `La marge avant de « ${id} » chevauche de ${fmSwingHit.overlapCm} cm le débattement intérieur de « ${fix.id} ».`,
+                {
+                  furnitureId: id,
+                  targetId: fix.id,
+                  overlapCm: fmSwingHit.overlapCm,
+                  rect: fmSwingHit.rect,
+                  disk: fmSwingHit.disk,
+                }
+              )
+            );
+          }
+        }
+      }
+
+      if (!hitSwing && fix.type === 'fenetre' && hauteur > allege && geom.windowLightRect) {
+        const lightHit = intersectRects(solid, geom.windowLightRect);
+        if (lightHit) {
+          warnings.push(
+            _valMakeIssue(
+              'window_obstruction',
+              `« ${id} » (hauteur ${hauteur} cm > allège ${allege} cm) obstrue la lumière devant la fenêtre « ${fix.id} » (${lightHit.overlapCm} cm).`,
+              {
+                furnitureId: id,
+                targetId: fix.id,
+                overlapCm: lightHit.overlapCm,
+                rect: lightHit.rect,
+              }
+            )
+          );
+        }
+      }
+    }
+
+    if (!meuble.au_sol) {
+      const wallPassages = _valCollectWallPassages(solid, piece, staticObstacles);
+      for (const { targetId, gap } of wallPassages) {
+        recordPassage(id, targetId, targetId, gap);
+      }
+    }
+
+    for (const { sf, geom } of semiFixedItems) {
+      if (geom.ancrage === 'mur' && geom.accessRect) {
+        const hit = intersectRects(solid, geom.accessRect);
+        if (hit) {
+          warnings.push(
+            _valMakeIssue(
+              'semi_fixed_blocked',
+              `« ${id} » bloque l’accès à l’élément semi-fixe non déplaçable « ${sf.id} ».`,
+              {
+                furnitureId: id,
+                targetId: sf.id,
+                overlapCm: hit.overlapCm,
+                rect: hit.rect,
+              }
+            )
+          );
+        }
+      } else if (
+        geom.ancrage === 'coordonnees' &&
+        geom.x > solid.x &&
+        geom.x < solid.x + solid.w &&
+        geom.y > solid.y &&
+        geom.y < solid.y + solid.h
+      ) {
+        warnings.push(
+          _valMakeIssue(
+            'semi_fixed_blocked',
+            `« ${id} » recouvre l’élément semi-fixe non déplaçable « ${sf.id} ».`,
+            {
+              furnitureId: id,
+              targetId: sf.id,
+              rect: {
+                x: Math.max(solid.x, geom.x - 5),
+                y: Math.max(solid.y, geom.y - 5),
+                w: Math.min(10, solid.x + solid.w - Math.max(solid.x, geom.x - 5)),
+                h: Math.min(10, solid.y + solid.h - Math.max(solid.y, geom.y - 5)),
+              },
+            }
+          )
+        );
+      }
+    }
+  }
+
+  for (let i = 0; i < placed.length; i++) {
+    for (let j = i + 1; j < placed.length; j++) {
+      const a = placed[i];
+      const b = placed[j];
+      if (!a.meuble.au_sol && !b.meuble.au_sol) {
+        const hit = intersectRects(a.solid, b.solid);
+        if (hit) {
+          errors.push(
+            _valMakeIssue(
+              'solid_collision',
+              `« ${a.meuble.id} » et « ${b.meuble.id} » se chevauchent de ${hit.overlapCm} cm.`,
+              {
+                furnitureId: a.meuble.id,
+                targetId: b.meuble.id,
+                overlapCm: hit.overlapCm,
+                rect: hit.rect,
+              }
+            )
+          );
+        }
+
+        const gap = measureGap(a.solid, b.solid);
+        if (gap) {
+          recordPassage(a.meuble.id, b.meuble.id, `« ${b.meuble.id} »`, gap);
+        }
+      }
+
+      if (a.frontMargin && !b.meuble.au_sol) {
+        const fmHit = intersectRects(a.frontMargin, b.solid);
+        if (fmHit) {
+          errors.push(
+            _valMakeIssue(
+              'front_margin_blocked',
+              `La marge avant de « ${a.meuble.id} » est bloquée de ${fmHit.overlapCm} cm par « ${b.meuble.id} ».`,
+              {
+                furnitureId: a.meuble.id,
+                targetId: b.meuble.id,
+                overlapCm: fmHit.overlapCm,
+                rect: fmHit.rect,
+              }
+            )
+          );
+        }
+      }
+
+      if (b.frontMargin && !a.meuble.au_sol) {
+        const fmHit = intersectRects(b.frontMargin, a.solid);
+        if (fmHit) {
+          errors.push(
+            _valMakeIssue(
+              'front_margin_blocked',
+              `La marge avant de « ${b.meuble.id} » est bloquée de ${fmHit.overlapCm} cm par « ${a.meuble.id} ».`,
+              {
+                furnitureId: b.meuble.id,
+                targetId: a.meuble.id,
+                overlapCm: fmHit.overlapCm,
+                rect: fmHit.rect,
+              }
+            )
+          );
+        }
+      }
+
+      if (a.frontMargin && b.frontMargin) {
+        const overlapHit = intersectRects(a.frontMargin, b.frontMargin);
+        if (overlapHit) {
+          warnings.push(
+            _valMakeIssue(
+              'front_margin_overlap',
+              `Les marges avant de « ${a.meuble.id} » et « ${b.meuble.id} » se chevauchent de ${overlapHit.overlapCm} cm.`,
+              {
+                furnitureId: a.meuble.id,
+                targetId: b.meuble.id,
+                overlapCm: overlapHit.overlapCm,
+                rect: overlapHit.rect,
+              }
+            )
+          );
+        }
+      }
+    }
+  }
+
+  const surface_utile_cm2 = computeUsableArea({
+    piece,
+    zones_interdites: zonesList,
+    fixes: fixesList,
+  });
+
+  let rawFurnitureArea = 0;
+  for (const item of placed) {
+    if (!item.meuble.au_sol) {
+      rawFurnitureArea += item.solid.w * item.solid.h;
+    }
+  }
+  const surface_meubles_cm2 = Math.min(surface_utile_cm2, Math.round(rawFurnitureArea));
+  const surface_libre_pct = surface_utile_cm2 > 0
+    ? Math.round(Math.max(0, 1 - surface_meubles_cm2 / surface_utile_cm2) * 100)
+    : 0;
+
+  return _valFinalizeReport(errors, warnings, {
+    surface_utile_cm2,
+    surface_meubles_cm2,
+    surface_libre_pct,
+    plus_petit_goulot_cm: minGapCm,
+  });
+}
+
 // === src/parser.js ===
 /**
  * Parseur tolérant des réponses IA pour RoomSpec (v1).
@@ -1779,6 +2470,365 @@ function parseAiResponse(rawText, catalogMeubles = []) {
     errors,
     warnings
   };
+}
+
+// === src/prompt.js ===
+const _prmValidRotations = Object.freeze([0, 90, 180, 270]);
+
+function _prmInt(value, fallback = 0) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const rounded = Math.round(value);
+    return rounded === 0 ? 0 : rounded;
+  }
+  return fallback;
+}
+
+function _prmOptionalText(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function _prmUnwrapPlan(planOrProject) {
+  if (!planOrProject || typeof planOrProject !== 'object') return {};
+  if (!planOrProject.piece && planOrProject.plan && typeof planOrProject.plan === 'object') {
+    return planOrProject.plan;
+  }
+  return planOrProject;
+}
+
+function _prmCleanZone(zone) {
+  const out = {
+    id: String(zone?.id || ''),
+  };
+  const nom = _prmOptionalText(zone?.nom);
+  if (nom) out.nom = nom;
+  out.x = _prmInt(zone?.x, 0);
+  out.y = _prmInt(zone?.y, 0);
+  out.largeur = _prmInt(zone?.largeur, 0);
+  out.profondeur = _prmInt(zone?.profondeur, 0);
+  return out;
+}
+
+function _prmCleanFix(fix) {
+  const type = String(fix?.type || '');
+  const largeur = _prmInt(fix?.largeur, 0);
+  const out = {
+    id: String(fix?.id || ''),
+    type,
+  };
+  const nom = _prmOptionalText(fix?.nom);
+  if (nom) out.nom = nom;
+  out.mur = String(fix?.mur || '');
+  out.offset = _prmInt(fix?.offset, 0);
+  out.largeur = largeur;
+
+  if (type === 'porte' || type === 'fenetre') {
+    out.epaisseur = _prmInt(fix?.epaisseur, 0);
+    const gonds = typeof fix?.gonds === 'string' && fix.gonds.length > 0 ? fix.gonds : 'aucun';
+    out.gonds = gonds;
+    let defaultSwing = 0;
+    if (gonds === 'debut' || gonds === 'fin') {
+      defaultSwing = largeur;
+    } else if (gonds === 'double') {
+      defaultSwing = Math.round(largeur / 2);
+    }
+    out.debattement_interieur = gonds === 'aucun'
+      ? 0
+      : _prmInt(fix?.debattement_interieur, defaultSwing);
+    out.allege = _prmInt(fix?.allege, 0);
+  } else if (type === 'radiateur') {
+    out.epaisseur = _prmInt(fix?.epaisseur, 12);
+    out.marge_thermique = _prmInt(fix?.marge_thermique, 20);
+  } else if (type === 'colonne') {
+    out.epaisseur = _prmInt(fix?.epaisseur, 30);
+  } else {
+    out.epaisseur = _prmInt(fix?.epaisseur, 0);
+  }
+
+  return out;
+}
+
+function _prmCleanSemiFix(semiFix) {
+  const ancrage = semiFix?.ancrage === 'coordonnees' || semiFix?.ancrage === 'mur'
+    ? semiFix.ancrage
+    : (semiFix?.mur ? 'mur' : 'coordonnees');
+  const out = {
+    id: String(semiFix?.id || ''),
+    type: String(semiFix?.type || ''),
+  };
+  const nom = _prmOptionalText(semiFix?.nom);
+  if (nom) out.nom = nom;
+  out.ancrage = ancrage;
+
+  if (ancrage === 'mur') {
+    out.mur = String(semiFix?.mur || '');
+    out.offset = _prmInt(semiFix?.offset, 0);
+  } else {
+    out.x = _prmInt(semiFix?.x, 0);
+    out.y = _prmInt(semiFix?.y, 0);
+  }
+
+  out.deplacable = Boolean(semiFix?.deplacable);
+  const note = _prmOptionalText(semiFix?.note);
+  if (note) out.note = note;
+  return out;
+}
+
+function _prmCleanMeuble(meuble) {
+  const out = {
+    id: String(meuble?.id || ''),
+  };
+  const nom = _prmOptionalText(meuble?.nom);
+  if (nom) out.nom = nom;
+  out.largeur = _prmInt(meuble?.largeur, 0);
+  out.profondeur = _prmInt(meuble?.profondeur, 0);
+  out.hauteur = _prmInt(meuble?.hauteur, 75);
+
+  const rawRotations = Array.isArray(meuble?.rotations)
+    ? meuble.rotations.filter((r) => _prmValidRotations.includes(r))
+    : [];
+  out.rotations = rawRotations.length > 0 ? [...new Set(rawRotations)] : [..._prmValidRotations];
+
+  out.marge_avant = _prmInt(meuble?.marge_avant, 0);
+  out.au_sol = Boolean(meuble?.au_sol);
+  const preference = _prmOptionalText(meuble?.preference);
+  if (preference) out.preference = preference;
+  return out;
+}
+
+function buildRoomSpecInput(plan) {
+  const rawPlan = _prmUnwrapPlan(plan);
+  const rawPiece = rawPlan.piece || {};
+
+  return {
+    unite: 'cm',
+    repere: {
+      origine: 'nord-ouest',
+      axe_x: 'est',
+      axe_y: 'sud',
+      offset_mur: 'nord/sud depuis x=0 (ouest->est) ; est/ouest depuis y=0 (nord->sud)',
+      rotation_face_avant: {
+        0: CANONICAL_FACE_AVANT[0],
+        90: CANONICAL_FACE_AVANT[90],
+        180: CANONICAL_FACE_AVANT[180],
+        270: CANONICAL_FACE_AVANT[270],
+      },
+    },
+    piece: {
+      largeur: _prmInt(rawPiece.largeur, 0),
+      profondeur: _prmInt(rawPiece.profondeur, 0),
+    },
+    zones_interdites: Array.isArray(rawPlan.zones_interdites)
+      ? rawPlan.zones_interdites.filter(Boolean).map(_prmCleanZone)
+      : [],
+    fixes: Array.isArray(rawPlan.fixes)
+      ? rawPlan.fixes.filter(Boolean).map(_prmCleanFix)
+      : [],
+    semi_fixes: Array.isArray(rawPlan.semi_fixes)
+      ? rawPlan.semi_fixes.filter(Boolean).map(_prmCleanSemiFix)
+      : [],
+    meubles: Array.isArray(rawPlan.meubles)
+      ? rawPlan.meubles.filter(Boolean).map(_prmCleanMeuble)
+      : [],
+  };
+}
+
+const _prmOutputSchemaExample = Object.freeze({
+  variantes: [
+    {
+      nom: 'Variante A — Nom descriptif',
+      placements: [
+        { id: 'id_meuble', x: 0, y: 0, rotation: 0, face_avant: 'sud' },
+      ],
+      points_forts: ['Point fort 1', 'Point fort 2'],
+      compromis: ['Compromis éventuel'],
+    },
+  ],
+});
+
+function _prmFormatJsonFence(value) {
+  return `\`\`\`json\n${JSON.stringify(value, null, 2)}\n\`\`\``;
+}
+
+function _prmExtractOptionalNote(opts) {
+  if (!opts || typeof opts !== 'object') return '';
+  return (
+    _prmOptionalText(opts.userInstruction)
+    || _prmOptionalText(opts.consigne)
+    || _prmOptionalText(opts.instruction)
+    || _prmOptionalText(opts.note)
+    || ''
+  );
+}
+
+function buildInitialPrompt(plan, opts = {}) {
+  const input = buildRoomSpecInput(plan);
+  const rawNb = opts?.nbVariantes;
+  const nbVariantes = typeof rawNb === 'number' && Number.isFinite(rawNb) && rawNb >= 1
+    ? Math.round(rawNb)
+    : 3;
+  const userNote = _prmExtractOptionalNote(opts);
+
+  const sections = [
+    'Tu es un architecte d’intérieur spécialisé en agencement 2D sous contraintes géométriques strictes.',
+    `Propose ${nbVariantes} variantes contrastées d’aménagement pour la pièce décrite ci-dessous en plaçant chaque meuble du catalogue exactement une fois.`,
+    [
+      '## 4 règles non négociables',
+      `1. **Repère & axe global (\`repere\`, \`offset\`)** : toutes les cotes sont en entiers \`cm\`. Origine \`(0, 0)\` au coin nord-ouest, \`x\` vers l’est (\`0 .. ${input.piece.largeur}\`), \`y\` vers le sud (\`0 .. ${input.piece.profondeur}\`). Sur les \`fixes\` et \`semi_fixes\` muraux, \`offset\` suit toujours l’axe global unique : murs \`nord\`/\`sud\` depuis \`x = 0\` (ouest -> est) ; murs \`est\`/\`ouest\` depuis \`y = 0\` (nord -> sud).`,
+      '2. **Table canonique `rotation` ↔ `face_avant` & emprise** : `(x, y)` est le coin nord-ouest du meuble **après rotation**. Emprise `(largeur, profondeur)` à `0°`/`180°`, inversée en `(profondeur, largeur)` à `90°`/`270°`. Redondance obligatoire : 0° → "sud", 90° → "ouest", 180° → "nord", 270° → "est". Respecter les `rotations` autorisées de chaque meuble.',
+      '3. **Contraintes géométriques & circulation** : aucun dépassement hors enveloppe, aucune collision avec les `zones_interdites` ni les saillies (`epaisseur`), ni avec le `debattement_interieur` d’une porte ou d’une fenêtre si `hauteur > allege` (un meuble bas avec `hauteur <= allege` peut passer sous la fenêtre), ni avec la `marge_thermique` d’un radiateur. Garder la `marge_avant` libre (hors pièce/obstacles), préserver les `semi_fixes` non déplaçables (`deplacable: false`), n’autoriser le chevauchement solide que sur les éléments `au_sol: true`, et viser des passages de circulation de `70–90 cm`.',
+      `4. **Format de sortie JSON strict** : réponds **uniquement** avec un bloc JSON valide (sans texte avant/après ni commentaires) contenant \`"variantes"\` (${nbVariantes} variantes) conforme au schéma ci-dessous.`,
+    ].join('\n'),
+    `## Schéma JSON attendu (\`variantes\`)\n${_prmFormatJsonFence(_prmOutputSchemaExample)}`,
+  ];
+
+  if (userNote) {
+    sections.push(`## Consigne prioritaire de l’utilisateur\n${userNote}`);
+  }
+
+  sections.push(`## Données du plan (\`RoomSpecInput\`)\n${_prmFormatJsonFence(input)}`);
+
+  return sections.join('\n\n');
+}
+
+function _prmCleanPlacements(variant) {
+  const raw = Array.isArray(variant?.placements) ? variant.placements : [];
+  return raw.filter(Boolean).map((p) => {
+    const out = {
+      id: String(p.id || ''),
+      x: _prmInt(p.x, 0),
+      y: _prmInt(p.y, 0),
+      rotation: _prmInt(p.rotation, 0),
+    };
+    const face = _prmOptionalText(p.face_avant);
+    if (face) out.face_avant = face;
+    return out;
+  });
+}
+
+function _prmResolveReport(plan, variant, validationResult) {
+  if (validationResult && typeof validationResult === 'object') {
+    return validationResult;
+  }
+  return validateVariant(_prmUnwrapPlan(plan), variant || { placements: [] });
+}
+
+function _prmFormatStatusLabel(status) {
+  if (status === 'valide') return 'Valide';
+  if (status === 'avertissements') return 'Avertissements';
+  if (status === 'invalide') return 'Invalide';
+  return 'Inconnu';
+}
+
+function _prmSynthesizeIssueMessage(issue) {
+  const code = issue?.code || 'conflit';
+  const furniture = issue?.furnitureId ? `« ${issue.furnitureId} »` : 'Un meuble';
+  const target = issue?.targetId ? ` ↔ « ${issue.targetId} »` : '';
+  return `${code} (${furniture}${target})`;
+}
+
+function _prmFormatIssueLine(issue, index) {
+  const tag = issue?.severity === 'error' ? '[BLOQUANT]' : '[AVERTISSEMENT]';
+  let detail = _prmOptionalText(issue?.message) || _prmSynthesizeIssueMessage(issue);
+  const cmValue = typeof issue?.overlapCm === 'number' && Number.isFinite(issue.overlapCm)
+    ? Math.round(issue.overlapCm)
+    : (typeof issue?.distanceCm === 'number' && Number.isFinite(issue.distanceCm)
+      ? Math.round(issue.distanceCm)
+      : null);
+
+  if (cmValue !== null && !new RegExp(`\\b${cmValue}\\s*cm\\b`, 'i').test(detail)) {
+    detail = `${detail} (${cmValue} cm)`;
+  }
+
+  return `${index + 1}. ${tag} ${detail}`;
+}
+
+function _prmOrderIssues(report) {
+  const issues = Array.isArray(report?.issues) ? report.issues.filter(Boolean) : [];
+  const blocking = issues.filter((i) => i.severity === 'error');
+  const warnings = issues.filter((i) => i.severity !== 'error');
+  return [...blocking, ...warnings];
+}
+
+function buildCorrectionPrompt(plan, variant, validationResult) {
+  const rawPlan = _prmUnwrapPlan(plan);
+  const piece = rawPlan.piece || {};
+  const pieceW = _prmInt(piece.largeur, 0);
+  const pieceH = _prmInt(piece.profondeur, 0);
+  const variantName = _prmOptionalText(variant?.nom) || 'Variante active';
+  const report = _prmResolveReport(rawPlan, variant, validationResult);
+  const orderedIssues = _prmOrderIssues(report);
+  const score = typeof report?.score === 'number' ? Math.round(report.score) : 0;
+  const statusLabel = _prmFormatStatusLabel(report?.status);
+
+  const issueBlock = orderedIssues.length > 0
+    ? orderedIssues.map((issue, idx) => _prmFormatIssueLine(issue, idx)).join('\n')
+    : 'Aucun conflit géométrique détecté (variante valide).';
+
+  const cleanPlacements = _prmCleanPlacements(variant);
+
+  return [
+    `Correction géométrique ciblée pour la variante « ${variantName} » (pièce ${pieceW} × ${pieceH} cm — statut : ${statusLabel}, score : ${score}/100).`,
+    `## Conflits à corriger (erreurs bloquantes puis avertissements)\n${issueBlock}`,
+    `## Placements actuels (retouches manuelles incluses)\n${_prmFormatJsonFence({ placements: cleanPlacements })}`,
+    'Corrige tous les éléments [BLOQUANT] (et réduis les [AVERTISSEMENT] si possible) en préservant autant que possible l’intention d’aménagement d’origine. Réponds uniquement avec un bloc JSON valide au format strict `{"variantes": [{"nom": "...", "placements": [{"id": "...", "x": 0, "y": 0, "rotation": 0, "face_avant": "sud"}], "points_forts": [...], "compromis": [...]}]}` (avec 0°→"sud", 90°→"ouest", 180°→"nord", 270°→"est").',
+  ].join('\n\n');
+}
+
+function _prmFormatValidationSummary(report) {
+  const orderedIssues = _prmOrderIssues(report);
+  const blockingCount = typeof report?.errorCount === 'number'
+    ? report.errorCount
+    : orderedIssues.filter((i) => i.severity === 'error').length;
+  const warningCount = typeof report?.warningCount === 'number'
+    ? report.warningCount
+    : orderedIssues.filter((i) => i.severity !== 'error').length;
+  const score = typeof report?.score === 'number' ? Math.round(report.score) : 0;
+  const statusLabel = _prmFormatStatusLabel(report?.status);
+
+  const summaryParts = [
+    `Statut : ${statusLabel}`,
+    `Score : ${score}/100 (${blockingCount} erreur(s) bloquante(s), ${warningCount} avertissement(s))`,
+  ];
+
+  const metrics = report?.metrics;
+  if (metrics && typeof metrics === 'object') {
+    if (typeof metrics.surface_libre_pct === 'number') {
+      summaryParts.push(`Surface libre : ${Math.round(metrics.surface_libre_pct)} %`);
+    }
+    if (typeof metrics.plus_petit_goulot_cm === 'number') {
+      summaryParts.push(`Plus petit goulot : ${Math.round(metrics.plus_petit_goulot_cm)} cm`);
+    }
+  }
+
+  const lines = [summaryParts.join(' | ')];
+  if (orderedIssues.length > 0) {
+    lines.push(...orderedIssues.map((issue, idx) => _prmFormatIssueLine(issue, idx)));
+  } else {
+    lines.push('Aucun conflit géométrique détecté.');
+  }
+  return lines.join('\n');
+}
+
+function buildRefinementPrompt(plan, variant, userInstruction, validationResult) {
+  const rawPlan = _prmUnwrapPlan(plan);
+  const piece = rawPlan.piece || {};
+  const pieceW = _prmInt(piece.largeur, 0);
+  const pieceH = _prmInt(piece.profondeur, 0);
+  const variantName = _prmOptionalText(variant?.nom) || 'Variante active';
+  const report = _prmResolveReport(rawPlan, variant, validationResult);
+  const cleanPlacements = _prmCleanPlacements(variant);
+  const instruction = _prmOptionalText(userInstruction)
+    || 'Optimiser l’aménagement actuel (circulation, lumière naturelle et ergonomie) tout en respectant l’ensemble des contraintes géométriques.';
+
+  return [
+    `Affinage et évolution de la variante « ${variantName} » (pièce ${pieceW} × ${pieceH} cm).`,
+    `## Consigne de l’utilisateur\n${instruction}`,
+    `## Résumé de validation géométrique\n${_prmFormatValidationSummary(report)}`,
+    `## Placements actuels (retouches manuelles incluses)\n${_prmFormatJsonFence({ placements: cleanPlacements })}`,
+    'À partir de cet état actuel, applique la consigne ci-dessus tout en maintenant ou améliorant la validité géométrique. Réponds uniquement avec un bloc JSON valide au format strict `{"variantes": [{"nom": "...", "placements": [{"id": "...", "x": 0, "y": 0, "rotation": 0, "face_avant": "sud"}], "points_forts": [...], "compromis": [...]}]}` (avec 0° → "sud", 90° → "ouest", 180° → "nord", 270° → "est").',
+  ].join('\n\n');
 }
 
 // === src/presets.js ===
