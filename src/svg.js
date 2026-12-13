@@ -121,7 +121,61 @@ function _svgRenderDimensions(plan) {
   const H = plan.piece.profondeur;
   const parts = ['<g data-layer="dimensions" pointer-events="none">'];
 
-  const topY = -38;
+  // Opening / wall element cotations packed into non-overlapping tiers
+  const tiersByWall = { nord: [], sud: [], ouest: [], est: [] };
+  const fixes = [...(plan.fixes || [])].sort((a, b) => {
+    const rank = (t) => (t === 'porte' || t === 'fenetre' ? 0 : 1);
+    return rank(a.type) - rank(b.type);
+  });
+
+  const fixDims = [];
+  for (const fix of fixes) {
+    const o = fix.offset;
+    const L = fix.largeur;
+    if (!(L > 0)) continue;
+    const mur = fix.mur;
+    const wallTiers = tiersByWall[mur];
+    if (!wallTiers) continue;
+
+    let tierIdx = 0;
+    while (
+      wallTiers[tierIdx]
+      && wallTiers[tierIdx].some(([s, e]) => Math.min(e, o + L) > Math.max(s, o))
+    ) {
+      tierIdx += 1;
+    }
+    if (!wallTiers[tierIdx]) wallTiers[tierIdx] = [];
+    wallTiers[tierIdx].push([o, o + L]);
+    const tierOffset = 14 + tierIdx * 12;
+
+    if (mur === 'nord') {
+      const y = -tierOffset;
+      fixDims.push(
+        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="${o}" y1="0" x2="${o}" y2="${y - 2}" /><line x1="${o + L}" y1="0" x2="${o + L}" y2="${y - 2}" /></g>`,
+        _svgRenderDimensionLine(o, y, o + L, y, `${L}`, -6)
+      );
+    } else if (mur === 'sud') {
+      const y = H + tierOffset;
+      fixDims.push(
+        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="${o}" y1="${H}" x2="${o}" y2="${y + 2}" /><line x1="${o + L}" y1="${H}" x2="${o + L}" y2="${y + 2}" /></g>`,
+        _svgRenderDimensionLine(o, y, o + L, y, `${L}`, 7)
+      );
+    } else if (mur === 'ouest') {
+      const x = -tierOffset;
+      fixDims.push(
+        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="0" y1="${o}" x2="${x - 2}" y2="${o}" /><line x1="0" y1="${o + L}" x2="${x - 2}" y2="${o + L}" /></g>`,
+        _svgRenderDimensionLine(x, o, x, o + L, `${L}`, -7, true)
+      );
+    } else if (mur === 'est') {
+      const x = W + tierOffset;
+      fixDims.push(
+        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="${W}" y1="${o}" x2="${x + 2}" y2="${o}" /><line x1="${W}" y1="${o + L}" x2="${x + 2}" y2="${o + L}" /></g>`,
+        _svgRenderDimensionLine(x, o, x, o + L, `${L}`, 8, true)
+      );
+    }
+  }
+
+  const topY = -(14 + Math.max(2, tiersByWall.nord.length) * 12);
   parts.push(
     `<g stroke="${_svgPalette.cotation}" stroke-width="0.5" stroke-dasharray="2 2" opacity="0.7">`,
     `<line x1="0" y1="0" x2="0" y2="${topY - 3}" />`,
@@ -130,7 +184,7 @@ function _svgRenderDimensions(plan) {
     _svgRenderDimensionLine(0, topY, W, topY, `${W} cm`, -7)
   );
 
-  const leftX = -38;
+  const leftX = -(14 + Math.max(2, tiersByWall.ouest.length) * 12);
   parts.push(
     `<g stroke="${_svgPalette.cotation}" stroke-width="0.5" stroke-dasharray="2 2" opacity="0.7">`,
     `<line x1="0" y1="0" x2="${leftX - 3}" y2="0" />`,
@@ -139,51 +193,7 @@ function _svgRenderDimensions(plan) {
     _svgRenderDimensionLine(leftX, 0, leftX, H, `${H} cm`, -8, true)
   );
 
-  // Opening / wall element cotations
-  const usedIntervals = { nord: [], sud: [], ouest: [], est: [] };
-  const fixes = [...(plan.fixes || [])].sort((a, b) => {
-    const rank = (t) => (t === 'porte' || t === 'fenetre' ? 0 : 1);
-    return rank(a.type) - rank(b.type);
-  });
-
-  for (const fix of fixes) {
-    const o = fix.offset;
-    const L = fix.largeur;
-    if (!(L > 0)) continue;
-    const mur = fix.mur;
-    if (!usedIntervals[mur]) continue;
-    const overlaps = usedIntervals[mur].some(([s, e]) => Math.min(e, o + L) > Math.max(s, o));
-    const tierOffset = overlaps ? 26 : 14;
-    if (!overlaps) usedIntervals[mur].push([o, o + L]);
-
-    if (mur === 'nord') {
-      const y = -tierOffset;
-      parts.push(
-        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="${o}" y1="0" x2="${o}" y2="${y - 2}" /><line x1="${o + L}" y1="0" x2="${o + L}" y2="${y - 2}" /></g>`,
-        _svgRenderDimensionLine(o, y, o + L, y, `${L}`, -6)
-      );
-    } else if (mur === 'sud') {
-      const y = H + tierOffset;
-      parts.push(
-        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="${o}" y1="${H}" x2="${o}" y2="${y + 2}" /><line x1="${o + L}" y1="${H}" x2="${o + L}" y2="${y + 2}" /></g>`,
-        _svgRenderDimensionLine(o, y, o + L, y, `${L}`, 7)
-      );
-    } else if (mur === 'ouest') {
-      const x = -tierOffset;
-      parts.push(
-        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="0" y1="${o}" x2="${x - 2}" y2="${o}" /><line x1="0" y1="${o + L}" x2="${x - 2}" y2="${o + L}" /></g>`,
-        _svgRenderDimensionLine(x, o, x, o + L, `${L}`, -7, true)
-      );
-    } else if (mur === 'est') {
-      const x = W + tierOffset;
-      parts.push(
-        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="${W}" y1="${o}" x2="${x + 2}" y2="${o}" /><line x1="${W}" y1="${o + L}" x2="${x + 2}" y2="${o + L}" /></g>`,
-        _svgRenderDimensionLine(x, o, x, o + L, `${L}`, 8, true)
-      );
-    }
-  }
-
-  parts.push('</g>');
+  parts.push(...fixDims, '</g>');
   return parts.join('');
 }
 
@@ -533,6 +543,7 @@ function _svgRenderFurniture(plan, opts, layers) {
   const entries = [];
   for (const placement of placements) {
     if (!placement || !placement.id) continue;
+    if (!Number.isFinite(placement.x) || !Number.isFinite(placement.y)) continue;
     const meuble = byId.get(placement.id);
     if (!meuble) continue;
     const boxes = getFurnitureBoxes(meuble, placement);
@@ -629,7 +640,7 @@ function _svgFindFurnitureSolidRect(plan, opts, furnitureId) {
   if (!furnitureId || !opts.variant || !Array.isArray(opts.variant.placements)) return null;
   const meuble = (plan.meubles || []).find((m) => m && m.id === furnitureId);
   const placement = opts.variant.placements.find((p) => p && p.id === furnitureId);
-  if (!meuble || !placement) return null;
+  if (!meuble || !placement || !Number.isFinite(placement.x) || !Number.isFinite(placement.y)) return null;
   return getFurnitureBoxes(meuble, placement).solid;
 }
 
@@ -873,8 +884,30 @@ export function renderComparisonSvg(plan, variants = [], reports = [], opts = {}
   const cardMargin = Number.isFinite(opts.margin) && opts.margin >= 0 ? opts.margin : 46;
   const sceneW = W + cardMargin * 2;
   const sceneH = H + cardMargin * 2;
-  const bannerH = Math.max(58, Math.round(sceneW * 0.12));
   const cardW = sceneW;
+  const titleSize = Math.max(11, Math.min(15, Math.round(cardW * 0.026)));
+  const metaSize = Math.max(10, Math.min(13, Math.round(cardW * 0.022)));
+  const badgeH = Math.round(metaSize * 1.65);
+
+  const needsCompactBanner = cardW < 360 || list.some((_v, idx) => {
+    const rep = Array.isArray(reports) ? reports[idx] : null;
+    const sm = _svgStatusMeta(rep?.status);
+    const bw = Math.min(128, Math.max(78, sm.label.length * metaSize * 0.68 + 16));
+    const freeStr = Number.isFinite(rep?.metrics?.surface_libre_pct)
+      ? `${rep.metrics.surface_libre_pct}% libre`
+      : '—% libre';
+    const countsStr = rep
+      ? `${rep.errorCount ?? 0} err. · ${rep.warningCount ?? 0} avert.`
+      : '';
+    if (!countsStr) return false;
+    const estFreeEnd = 14 + bw + 84 + freeStr.length * metaSize * 0.64;
+    const estCountsStart = cardW - 14 - countsStr.length * Math.max(9, metaSize - 1) * 0.62;
+    return estFreeEnd + 10 > estCountsStart;
+  });
+
+  const bannerH = needsCompactBanner
+    ? Math.max(76, Math.round(sceneW * 0.14))
+    : Math.max(58, Math.round(sceneW * 0.12));
   const cardH = sceneH + bannerH;
 
   const cols = Number.isInteger(opts.columns) && opts.columns > 0
@@ -911,10 +944,10 @@ export function renderComparisonSvg(plan, variants = [], reports = [], opts = {}
       : '';
 
     const bannerY = sceneH;
-    const titleSize = Math.max(11, Math.min(15, Math.round(cardW * 0.026)));
-    const metaSize = Math.max(10, Math.min(13, Math.round(cardW * 0.022)));
     const badgeW = Math.min(128, Math.max(78, statusMeta.label.length * metaSize * 0.68 + 16));
-    const badgeH = Math.round(metaSize * 1.65);
+    const titleY = bannerY + Math.round(bannerH * (needsCompactBanner ? 0.22 : 0.34));
+    const metaY = bannerY + Math.round(bannerH * (needsCompactBanner ? 0.52 : 0.68));
+    const row3Y = bannerY + Math.round(bannerH * 0.80);
 
     const cardParts = [
       `<g data-variant-index="${idx}" transform="translate(${cx}, ${cy})" style="cursor:pointer">`,
@@ -933,17 +966,30 @@ export function renderComparisonSvg(plan, variants = [], reports = [], opts = {}
       '</g>',
       `<rect x="1" y="${bannerY}" width="${cardW - 2}" height="${bannerH - 1}" rx="6" fill="#FFFFFF" />`,
       `<line x1="0" y1="${bannerY}" x2="${cardW}" y2="${bannerY}" stroke="#E2E8F0" stroke-width="1.2" />`,
-      `<text x="14" y="${bannerY + Math.round(bannerH * 0.34)}" dominant-baseline="central" font-family="${_svgSansFont}" font-size="${titleSize}" font-weight="700" fill="${_svgPalette.wall}">${_svgEscapeXml(title)}</text>`,
-      `<rect x="14" y="${bannerY + Math.round(bannerH * 0.68) - badgeH / 2}" width="${badgeW}" height="${badgeH}" rx="4" fill="${statusMeta.bg}" stroke="${statusMeta.stroke}" stroke-width="1" />`,
-      `<text x="${14 + badgeW / 2}" y="${bannerY + Math.round(bannerH * 0.68)}" text-anchor="middle" dominant-baseline="central" font-family="${_svgSansFont}" font-size="${metaSize}" font-weight="700" fill="${statusMeta.fg}">${_svgEscapeXml(statusMeta.label)}</text>`,
-      `<text x="${14 + badgeW + 12}" y="${bannerY + Math.round(bannerH * 0.68)}" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${metaSize}" font-weight="700" fill="${_svgPalette.wall}">${_svgEscapeXml(scoreText)}</text>`,
-      `<text x="${14 + badgeW + 84}" y="${bannerY + Math.round(bannerH * 0.68)}" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${metaSize}" fill="${_svgPalette.cotation}">${_svgEscapeXml(freePct)}</text>`,
+      `<text x="14" y="${titleY}" dominant-baseline="central" font-family="${_svgSansFont}" font-size="${titleSize}" font-weight="700" fill="${_svgPalette.wall}">${_svgEscapeXml(title)}</text>`,
+      `<rect x="14" y="${metaY - badgeH / 2}" width="${badgeW}" height="${badgeH}" rx="4" fill="${statusMeta.bg}" stroke="${statusMeta.stroke}" stroke-width="1" />`,
+      `<text x="${14 + badgeW / 2}" y="${metaY}" text-anchor="middle" dominant-baseline="central" font-family="${_svgSansFont}" font-size="${metaSize}" font-weight="700" fill="${statusMeta.fg}">${_svgEscapeXml(statusMeta.label)}</text>`,
+      `<text x="${14 + badgeW + 12}" y="${metaY}" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${metaSize}" font-weight="700" fill="${_svgPalette.wall}">${_svgEscapeXml(scoreText)}</text>`,
     ];
 
-    if (countsText) {
+    if (needsCompactBanner) {
       cardParts.push(
-        `<text x="${cardW - 14}" y="${bannerY + Math.round(bannerH * 0.68)}" text-anchor="end" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${Math.max(9, metaSize - 1)}" fill="${_svgPalette.cotation}">${_svgEscapeXml(countsText)}</text>`
+        `<text x="14" y="${row3Y}" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${Math.max(9.5, metaSize - 0.5)}" fill="${_svgPalette.cotation}">${_svgEscapeXml(freePct)}</text>`
       );
+      if (countsText) {
+        cardParts.push(
+          `<text x="${cardW - 14}" y="${row3Y}" text-anchor="end" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${Math.max(9, metaSize - 1)}" fill="${_svgPalette.cotation}">${_svgEscapeXml(countsText)}</text>`
+        );
+      }
+    } else {
+      cardParts.push(
+        `<text x="${14 + badgeW + 84}" y="${metaY}" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${metaSize}" fill="${_svgPalette.cotation}">${_svgEscapeXml(freePct)}</text>`
+      );
+      if (countsText) {
+        cardParts.push(
+          `<text x="${cardW - 14}" y="${metaY}" text-anchor="end" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${Math.max(9, metaSize - 1)}" fill="${_svgPalette.cotation}">${_svgEscapeXml(countsText)}</text>`
+        );
+      }
     }
 
     cardParts.push('</g>');

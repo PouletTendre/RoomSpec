@@ -523,6 +523,63 @@ test('svgToPngBlob rejects cleanly outside browser DOM and rasterizes at 2x on o
   }
 });
 
+test('renderPlanSvg staggers tierOffset for 3+ overlapping fixes on the same wall without colliding with envelope dimensions', () => {
+  const plan = {
+    piece: { largeur: 400, profondeur: 300 },
+    fixes: [
+      { id: 'fen_1', type: 'fenetre', mur: 'nord', offset: 80, largeur: 200, gonds: 'aucun' },
+      { id: 'rad_1', type: 'radiateur', mur: 'nord', offset: 100, largeur: 160, epaisseur: 12, marge_thermique: 20 },
+      { id: 'col_1', type: 'colonne', mur: 'nord', offset: 120, largeur: 60, epaisseur: 30 },
+    ],
+  };
+
+  const svg = renderPlanSvg(plan);
+
+  // Extract dimension lines inside dimensions layer for widths 200, 160, 60, and envelope 400 cm
+  const dimLayer = svg.match(/<g data-layer="dimensions"[^>]*>[\s\S]*<\/g>/)?.[0] || '';
+  const yPositions = new Set();
+  for (const m of dimLayer.matchAll(/<line x1="(?:80|100|120|0)" y1="(-?\d+)" x2="(?:280|260|180|400)" y2="\1"/g)) {
+    yPositions.add(Number(m[1]));
+  }
+  assert.equal(yPositions.size, 4, `Expected 4 distinct dimension tier Y lines (3 fixes + room envelope), got ${[...yPositions]}`);
+});
+
+test('renderComparisonSvg prevents freePct from overlapping countsText when cardW < 360', () => {
+  const plan = {
+    piece: { largeur: 200, profondeur: 180 },
+    meubles: [{ id: 'lit', nom: 'Lit', largeur: 140, profondeur: 120, rotations: [0] }],
+  };
+  const variants = [
+    { nom: 'Compact A', placements: [{ id: 'lit', x: 10, y: 10, rotation: 0, face_avant: 'sud' }] },
+  ];
+  const reports = [
+    {
+      status: 'avertissements',
+      score: 88,
+      errorCount: 0,
+      warningCount: 2,
+      issues: [],
+      metrics: { surface_libre_pct: 60 },
+    },
+  ];
+
+  // cardW = 200 + 2*46 = 292 (< 360)
+  const svg = renderComparisonSvg(plan, variants, reports);
+  const freeMatch = svg.match(/<text[^>]*\by="([^"]+)"[^>]*>60% libre<\/text>/);
+  const countsMatch = svg.match(/<text[^>]*\by="([^"]+)"[^>]*>0 err\. · 2 avert\.<\/text>/);
+  const scoreMatch = svg.match(/<text[^>]*\by="([^"]+)"[^>]*>88\/100<\/text>/);
+  assert.ok(freeMatch && countsMatch && scoreMatch);
+
+  // In compact mode, freePct + countsText move below score row (so freePct doesn't collide horizontally with countsText)
+  assert.notEqual(freeMatch[1], scoreMatch[1], 'freePct should wrap onto its own banner row on narrow cards');
+  const freeXMatch = svg.match(/<text x="([^"]+)"[^>]*>60% libre<\/text>/);
+  const countsXMatch = svg.match(/<text x="([^"]+)"[^>]*>0 err\. · 2 avert\.<\/text>/);
+  assert.ok(freeXMatch && countsXMatch);
+  assert.ok(Number(freeXMatch[1]) <= 20);
+  assert.ok(Number(countsXMatch[1]) >= 260);
+});
+
+
 
 
 

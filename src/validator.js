@@ -28,7 +28,7 @@ const _valRuleMeta = Object.freeze({
   front_margin_swing_overlap: { severity: 'warning', penalty: 6, title: 'Marge avant dans débattement' },
   window_obstruction: { severity: 'warning', penalty: 8, title: 'Obstruction fenêtre' },
   semi_fixed_blocked: { severity: 'warning', penalty: 8, title: 'Élément semi-fixe bloqué' },
-  narrow_passage: { severity: 'warning', penalty: 6, title: 'Passage étroit' },
+  narrow_passage: { severity: 'warning', penalty: 6, title: 'Goulot étroit' },
 });
 
 function _valMakeIssue(code, message, extra = {}) {
@@ -246,8 +246,29 @@ export function validateVariant(plan, variant) {
   const seenIds = new Set();
   const placed = [];
 
-  for (const placement of placements) {
-    if (!placement || typeof placement.id !== 'string' || placement.id === '') continue;
+  for (let pIdx = 0; pIdx < placements.length; pIdx += 1) {
+    const placement = placements[pIdx];
+    if (
+      !placement
+      || typeof placement !== 'object'
+      || Array.isArray(placement)
+      || typeof placement.id !== 'string'
+      || placement.id.trim() === ''
+    ) {
+      const rawId = placement && typeof placement === 'object' && !Array.isArray(placement) && placement.id != null
+        ? String(placement.id).trim()
+        : '';
+      errors.push(
+        _valMakeIssue(
+          'unknown_furniture',
+          rawId
+            ? `Placement #${pIdx + 1} : identifiant de meuble invalide « ${rawId} ».`
+            : `Placement #${pIdx + 1} invalide : identifiant « id » manquant ou vide.`,
+          rawId ? { furnitureId: rawId } : {}
+        )
+      );
+      continue;
+    }
     const id = placement.id;
 
     if (seenIds.has(id)) {
@@ -291,22 +312,40 @@ export function validateVariant(plan, variant) {
           { furnitureId: id }
         )
       );
-      if (!isCanonicalRotation) {
-        continue;
+    }
+
+    if (isCanonicalRotation) {
+      const expectedFaceAvant = CANONICAL_FACE_AVANT[placement.rotation];
+      if (placement.face_avant !== expectedFaceAvant) {
+        errors.push(
+          _valMakeIssue(
+            'face_avant_mismatch',
+            `Incohérence face_avant pour « ${id} » : reçu « ${placement.face_avant ?? 'aucune'} », attendu « ${expectedFaceAvant} » pour rotation ${placement.rotation}°.`,
+            { furnitureId: id }
+          )
+        );
       }
     }
 
-    const boxes = getFurnitureBoxes(meuble, placement);
-    if (placement.face_avant !== boxes.expectedFaceAvant) {
+    const hasValidCoords = typeof placement.x === 'number'
+      && Number.isFinite(placement.x)
+      && typeof placement.y === 'number'
+      && Number.isFinite(placement.y);
+    if (!hasValidCoords) {
       errors.push(
         _valMakeIssue(
-          'face_avant_mismatch',
-          `Incohérence face_avant pour « ${id} » : reçu « ${placement.face_avant ?? 'aucune'} », attendu « ${boxes.expectedFaceAvant} » pour rotation ${placement.rotation}°.`,
+          'out_of_bounds',
+          `Coordonnées (x, y) invalides ou non finies pour « ${id} » (x=${placement.x}, y=${placement.y}).`,
           { furnitureId: id }
         )
       );
     }
 
+    if (!isCanonicalRotation || !hasValidCoords) {
+      continue;
+    }
+
+    const boxes = getFurnitureBoxes(meuble, placement);
     placed.push({ meuble, placement, ...boxes });
   }
 
@@ -354,7 +393,7 @@ export function validateVariant(plan, variant) {
     warnings.push(
       _valMakeIssue(
         'narrow_passage',
-        `Passage étroit de ${gap.distanceCm} cm entre « ${furnitureId} » et ${targetLabel} (< 70 cm).`,
+        `Goulot étroit de ${gap.distanceCm} cm entre « ${furnitureId} » et ${targetLabel} (< 70 cm).`,
         {
           furnitureId,
           targetId,
@@ -541,7 +580,13 @@ export function validateVariant(plan, variant) {
     }
 
     if (!meuble.au_sol) {
-      const wallPassages = _valCollectWallPassages(solid, piece, staticObstacles);
+      const wallOccluders = [...staticObstacles];
+      for (const other of placed) {
+        if (other !== item && !other.meuble.au_sol) {
+          wallOccluders.push(other.solid);
+        }
+      }
+      const wallPassages = _valCollectWallPassages(solid, piece, wallOccluders);
       for (const { targetId, gap } of wallPassages) {
         recordPassage(id, targetId, targetId, gap);
       }

@@ -341,6 +341,49 @@ test('fails cleanly with empty variants array if any variant in a multi-variant 
   assert.match(res.errors[0], /y/);
 });
 
+test('does not let earlier closed non-JSON fence mask subsequent valid or truncated unclosed json fence', () => {
+  const validAfterTxt = [
+    '```txt',
+    'Explication rapide avant le JSON',
+    '```',
+    '',
+    '```json',
+    '{"variantes":[{"nom":"Après txt","placements":[{"id":"canape","x":10,"y":20,"rotation":0,"face_avant":"sud"}]}]}',
+    '```',
+  ].join('\n');
+  const res1 = parseAiResponse(validAfterTxt);
+  assert.equal(res1.ok, true);
+  assert.equal(res1.variants[0].nom, 'Après txt');
+
+  const truncatedAfterTxt = [
+    '```txt',
+    'Explication rapide avant le JSON',
+    '```',
+    '',
+    '```json',
+    '{"variantes":[{"nom":"Tronquée","placements":[{"id":"canape"',
+  ].join('\n');
+  const res2 = parseAiResponse(truncatedAfterTxt);
+  assert.equal(res2.ok, false);
+  assert.match(res2.errors[0], /tronqu/i);
+  assert.match(res2.errors[0], /(suite|continuer|concis)/i);
+});
+
+test('strips language tag cleanly on unclosed ```json fences without capturing "json" as payload', () => {
+  for (const emptyUnclosed of ['```json', '```json   ', '```json\n   ']) {
+    const res = parseAiResponse(emptyUnclosed);
+    assert.equal(res.ok, false);
+    assert.match(res.errors[0], /vide/i);
+    assert.doesNotMatch(res.errors[0], /Unexpected token.*json/i);
+  }
+
+  const tightTruncated = '```json{"variantes":[{"nom":"Sans espace"';
+  const resTight = parseAiResponse(tightTruncated);
+  assert.equal(resTight.ok, false);
+  assert.match(resTight.errors[0], /tronqu/i);
+});
+
+
 
 
 

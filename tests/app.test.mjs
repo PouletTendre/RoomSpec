@@ -1147,3 +1147,146 @@ test('initApp supports Ø 70/90 cm passage gauge collision & drag, 2-point ruler
   assert.match(vmRoot.innerHTML, /Côte à côte/);
 });
 
+test('initApp uses single roomspec:v1 key, persists layers & snapshots across reload, supports free-form semi_fixes.type, fixes type/gonds/rename/printHeader bugs, and escapes IDs', () => {
+  const harness = createTestAdapters();
+  const rootEl = { innerHTML: '' };
+  const app = initApp(rootEl, harness.adapters);
+
+  // 1) No separate 'roomspec:v1:snapshots' key in storage
+  assert.equal(harness.storage._dump('roomspec:v1:snapshots'), undefined);
+  assert.ok(harness.storage._dump('roomspec:v1'));
+
+  // 2) Layer persistence across page reload (via roomspec:v1 only)
+  app.setLayer('grid', false);
+  app.setLayer('dimensions', false);
+  app.setLayer('gauge', true);
+  assert.equal(harness.storage._dump('roomspec:v1:snapshots'), undefined);
+
+  // 3) Free-form semi_fixes.type with datalist of presets
+  assert.match(rootEl.innerHTML, /<datalist\s+id="rs-semi-fixe-types"/);
+  assert.match(rootEl.innerHTML, /<input[^>]*list="rs-semi-fixe-types"[^>]*data-prop="type"/);
+  const customSf = app.addSemiFixe({ type: 'thermostat_salon', ancrage: 'mur', mur: 'nord', offset: 120 });
+  assert.equal(customSf.item.type, 'thermostat_salon');
+  app.updateSemiFixe(customSf.item.id, { type: 'tableau_elec' });
+  assert.equal(app.getState().project.plan.semi_fixes.find((s) => s.id === customSf.item.id).type, 'tableau_elec');
+
+  // 4) Fix type-change & gonds rules
+  const p = app.addFixe({ type: 'porte', mur: 'nord', offset: 20, largeur: 90, gonds: 'debut', debattement_interieur: 75, allege: 0 });
+  // Switching single -> single ('debut' -> 'fin') preserves custom debattement_interieur (75)
+  app.updateFixe(p.item.id, { gonds: 'fin' });
+  assert.equal(app.getState().project.plan.fixes.find((f) => f.id === p.item.id).debattement_interieur, 75);
+  // Explicit debattement_interieur on gonds change is not clobbered
+  app.updateFixe(p.item.id, { gonds: 'double', debattement_interieur: 40 });
+  assert.equal(app.getState().project.plan.fixes.find((f) => f.id === p.item.id).debattement_interieur, 40);
+  // Changing porte -> fenetre defaults allege to 90 if it was 0
+  app.updateFixe(p.item.id, { type: 'fenetre' });
+  assert.equal(app.getState().project.plan.fixes.find((f) => f.id === p.item.id).allege, 90);
+  // Changing fenetre -> porte resets allege to 0
+  app.updateFixe(p.item.id, { type: 'porte' });
+  assert.equal(app.getState().project.plan.fixes.find((f) => f.id === p.item.id).allege, 0);
+
+  // 5) Canonical glossary label for gauge and no unused 'Réinit. meuble' button
+  app.setView('variants');
+  app.selectVariantFurniture('canape');
+  assert.match(rootEl.innerHTML, /Jauge de passage \(70\/90 cm\)/);
+  assert.doesNotMatch(rootEl.innerHTML, /Réinit\.\s*meuble/);
+
+  // 6) updateFurniture ID rename propagates to stored AI snapshots AND Undo/Redo history
+  const origCanapeX = app.getState().project.variantes[0].placements.find((pl) => pl.id === 'canape').x;
+  app.moveVariantFurniture('canape', origCanapeX + 20, 0, { snap: false });
+  app.moveVariantFurniture('canape', origCanapeX + 40, 0, { snap: false });
+  app.undoVariant(); // moves back to +20, puts +40 in redo stack
+  const renamed = app.updateFurniture('canape', { id: 'canape_principal' });
+  assert.equal(renamed.ok, true);
+  // Redo should use renamed ID 'canape_principal'
+  app.redoVariant();
+  assert.ok(app.getState().project.variantes[0].placements.some((pl) => pl.id === 'canape_principal' && pl.x === origCanapeX + 40));
+  assert.equal(app.getState().project.variantes[0].placements.some((pl) => pl.id === 'canape'), false);
+  // Undo should also use renamed ID 'canape_principal'
+  app.undoVariant();
+  assert.ok(app.getState().project.variantes[0].placements.some((pl) => pl.id === 'canape_principal' && pl.x === origCanapeX + 20));
+  // Reset to AI snapshot should restore origCanapeX with renamed ID 'canape_principal'
+  const resetRes = app.resetVariantToSnapshot(0);
+  assert.equal(resetRes.ok, true);
+  assert.ok(app.getState().project.variantes[0].placements.some((pl) => pl.id === 'canape_principal' && pl.x === origCanapeX));
+  assert.equal(app.getState().project.variantes[0].placements.some((pl) => pl.id === 'canape'), false);
+
+  // 7) Print header updates on setView (with DOM mock tracking print-header)
+  app.destroy();
+  let printHeaderHtml = '';
+  const queriedSelectors = [];
+  const listeners = new Map();
+  const printRoot = {
+    innerHTML: '',
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(evt) {
+      evt.target = evt.target || printRoot;
+      evt.preventDefault = evt.preventDefault || (() => {});
+      for (const fn of [...(listeners.get(evt.type) || [])]) fn(evt);
+    },
+    querySelector(sel) {
+      queriedSelectors.push(sel);
+      if (sel === '[data-region="print-header"]') {
+        return {
+          get innerHTML() { return printHeaderHtml; },
+          set innerHTML(v) { printHeaderHtml = v; },
+        };
+      }
+      if (/\[data-(?:card-)?id="(?:[^"\\]|\\.)*[^\\]"/.test(sel) === false && sel.includes('quote')) {
+        throw new Error(`Unescaped selector: ${sel}`);
+      }
+      if (sel.includes('data-card-id="zone"quote"') || sel.includes('data-card-id="meuble"quote"')) {
+        throw new Error(`Unescaped quote in selector: ${sel}`);
+      }
+      return null;
+    },
+  };
+
+  // Reload from ONLY 'roomspec:v1' and verify persisted layers & snapshots survived!
+  const reloadedApp = initApp(printRoot, createTestAdapters({ 'roomspec:v1': harness.storage._dump('roomspec:v1') }).adapters);
+  assert.equal(reloadedApp.getState().layers.grid, false);
+  assert.equal(reloadedApp.getState().layers.dimensions, false);
+  assert.equal(reloadedApp.getState().layers.gauge, true);
+  assert.equal(reloadedApp.getState().variantsView.gauge.enabled, true);
+
+  // Move canape_principal, then resetVariantToSnapshot after reload -> snapshot survived in roomspec:v1!
+  reloadedApp.moveVariantFurniture('canape_principal', origCanapeX + 33, 0, { snap: false });
+  reloadedApp.resetVariantToSnapshot(0);
+  assert.equal(
+    reloadedApp.getState().project.variantes[0].placements.find((pl) => pl.id === 'canape_principal').x,
+    origCanapeX
+  );
+
+  // Print header updates when switching views
+  reloadedApp.setView('variants');
+  assert.match(printHeaderHtml, /Variante A/);
+  reloadedApp.setView('base');
+  assert.doesNotMatch(printHeaderHtml, /Variante A/);
+
+  // 8) Special chars / quotes in IDs do not break querySelector escaping
+  const quoted = reloadedApp.addCustomFurniture({ id: 'meuble"quote', nom: 'Test' });
+  printRoot.dispatchEvent({
+    type: 'input',
+    target: { type: 'text', value: 'Renommé', dataset: { entity: 'meuble', id: quoted.item.id, prop: 'nom' } },
+  });
+  assert.ok(queriedSelectors.some((s) => s.includes('data-card-id="meuble\\"quote"')));
+
+  const quotedZone = reloadedApp.addForbiddenZone({ id: 'zone"quote', nom: 'Z' });
+  reloadedApp.selectEntity(null);
+  reloadedApp.selectEntity({ kind: 'zone_interdite', id: quotedZone.item.id });
+  assert.ok(queriedSelectors.some((s) => s.includes('data-card-id="zone\\"quote"')));
+  reloadedApp.startDrag('zone_interdite', quotedZone.item.id, { x: 10, y: 10 });
+  reloadedApp.moveDrag({ x: 25, y: 20 });
+  reloadedApp.endDrag();
+  assert.ok(queriedSelectors.some((s) => s.includes('data-id="zone\\"quote"')));
+
+  reloadedApp.destroy();
+});
+
+

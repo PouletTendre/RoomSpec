@@ -569,6 +569,44 @@ test('exportProjectJson and importProjectJson round-trip projects and reject inv
   assert.equal(bomImported.nom, sample.nom);
 });
 
+test('createProjectStore persists preferences and snapshots inside roomspec:v1 without polluting exported project JSON', () => {
+  const adapter = createMemoryStorage();
+  const store = createProjectStore(adapter);
+  const initial = store.loadAll();
+  const sampleId = initial.projects[0].id;
+
+  const savedPrefs = store.savePreferences({
+    layers: { grid: false, dimensions: true, gauge: true },
+  });
+  assert.deepEqual(savedPrefs.layers, { grid: false, dimensions: true, gauge: true });
+
+  const savedSnaps = store.saveSnapshots({
+    [sampleId]: [[{ id: 'canape', x: 5, y: 5, rotation: 0, face_avant: 'sud' }]],
+  });
+  assert.equal(savedSnaps[sampleId].length, 1);
+
+  // Saving project preserves preferences and snapshots in single roomspec:v1 key
+  const proj = store.loadAll().projects[0];
+  proj.nom = 'Salon modifié';
+  store.saveProject(proj);
+
+  const reloaded = store.loadAll();
+  assert.deepEqual(reloaded.preferences.layers, { grid: false, dimensions: true, gauge: true });
+  assert.equal(reloaded.snapshots[sampleId][0][0].x, 5);
+
+  // Duplicating copies snapshots; deleting removes deleted project snapshots
+  const dup = store.duplicateProject(sampleId);
+  assert.equal(store.loadAll().snapshots[dup.id][0][0].x, 5);
+  store.deleteProject(dup.id);
+  assert.equal(store.loadAll().snapshots[dup.id], undefined);
+
+  // Exported project JSON stays strictly clean per SPEC §2.3
+  const exported = JSON.parse(store.exportProjectJson(sampleId));
+  assert.equal('preferences' in exported, false);
+  assert.equal('snapshots' in exported, false);
+});
+
+
 
 
 

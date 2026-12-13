@@ -41,6 +41,21 @@ export function getFurnitureBoxes(meuble, placement) {
   };
 }
 
+function _geoWallPoint(W, H, mur, offset) {
+  switch (mur) {
+    case 'nord':
+      return { x: offset, y: 0 };
+    case 'sud':
+      return { x: offset, y: H };
+    case 'ouest':
+      return { x: 0, y: offset };
+    case 'est':
+      return { x: W, y: offset };
+    default:
+      throw new Error(`Mur inconnu: ${mur}`);
+  }
+}
+
 function _geoWallBandRect(W, H, mur, offset, length, depth, inset = 0) {
   switch (mur) {
     case 'nord':
@@ -58,18 +73,9 @@ function _geoWallBandRect(W, H, mur, offset, length, depth, inset = 0) {
 
 function _geoMakeQuarterDisk(W, H, mur, hingePos, r, towardEnd) {
   const spanStart = towardEnd ? hingePos : hingePos - r;
-  switch (mur) {
-    case 'nord':
-      return { cx: hingePos, cy: 0, r, box: { x: spanStart, y: 0, w: r, h: r } };
-    case 'sud':
-      return { cx: hingePos, cy: H, r, box: { x: spanStart, y: H - r, w: r, h: r } };
-    case 'ouest':
-      return { cx: 0, cy: hingePos, r, box: { x: 0, y: spanStart, w: r, h: r } };
-    case 'est':
-      return { cx: W, cy: hingePos, r, box: { x: W - r, y: spanStart, w: r, h: r } };
-    default:
-      throw new Error(`Mur inconnu: ${mur}`);
-  }
+  const { x: cx, y: cy } = _geoWallPoint(W, H, mur, hingePos);
+  const box = _geoWallBandRect(W, H, mur, spanStart, r, r, 0);
+  return { cx, cy, r, box };
 }
 
 export function getFixedGeometry(piece, fix) {
@@ -81,18 +87,9 @@ export function getFixedGeometry(piece, fix) {
   const e = fix.epaisseur || 0;
   const mt = fix.marge_thermique || 0;
 
-  let wallSegment;
-  if (mur === 'nord') {
-    wallSegment = { x1: o, y1: 0, x2: o + L, y2: 0 };
-  } else if (mur === 'sud') {
-    wallSegment = { x1: o, y1: H, x2: o + L, y2: H };
-  } else if (mur === 'ouest') {
-    wallSegment = { x1: 0, y1: o, x2: 0, y2: o + L };
-  } else if (mur === 'est') {
-    wallSegment = { x1: W, y1: o, x2: W, y2: o + L };
-  } else {
-    throw new Error(`Mur inconnu: ${mur}`);
-  }
+  const p1 = _geoWallPoint(W, H, mur, o);
+  const p2 = _geoWallPoint(W, H, mur, o + L);
+  const wallSegment = { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y };
 
   const bodyRect = e > 0 ? _geoWallBandRect(W, H, mur, o, L, e, 0) : null;
   const thermalRect = mt > 0 ? _geoWallBandRect(W, H, mur, o, L, mt, e) : null;
@@ -157,24 +154,7 @@ export function getSemiFixedGeometry(piece, semiFix) {
   const depthSize = Math.min(10, perpLen);
   const spanStart = Math.max(0, Math.min(wallLen - bandSize, o - 5));
   const accessRect = _geoWallBandRect(W, H, mur, spanStart, bandSize, depthSize, 0);
-
-  let x;
-  let y;
-  if (mur === 'nord') {
-    x = o;
-    y = 0;
-  } else if (mur === 'sud') {
-    x = o;
-    y = H;
-  } else if (mur === 'ouest') {
-    x = 0;
-    y = o;
-  } else if (mur === 'est') {
-    x = W;
-    y = o;
-  } else {
-    throw new Error(`Mur inconnu: ${mur}`);
-  }
+  const { x, y } = _geoWallPoint(W, H, mur, o);
 
   return {
     ancrage: 'mur',
@@ -199,17 +179,27 @@ export function intersectRects(a, b) {
   };
 }
 
+function _geoCircleRectOverlap(cx, cy, r, rect) {
+  const px = Math.max(rect.x, Math.min(cx, rect.x + rect.w));
+  const py = Math.max(rect.y, Math.min(cy, rect.y + rect.h));
+  const dist = Math.hypot(px - cx, py - cy);
+  if (!(dist < r - 1e-6)) return null;
+  return {
+    overlapCm: Math.max(1, Math.round(r - dist)),
+  };
+}
+
+export function intersectCircleRect(circle, rect) {
+  if (!circle || !rect || !(circle.r > 0) || !(rect.w > 0) || !(rect.h > 0)) {
+    return null;
+  }
+  return _geoCircleRectOverlap(circle.cx, circle.cy, circle.r, rect);
+}
+
 export function intersectRectQuarterDisk(rect, qd) {
   const clipped = intersectRects(rect, qd.box);
   if (!clipped) return null;
-  const c = clipped.rect;
-  const px = Math.max(c.x, Math.min(qd.cx, c.x + c.w));
-  const py = Math.max(c.y, Math.min(qd.cy, c.y + c.h));
-  const dist = Math.hypot(px - qd.cx, py - qd.cy);
-  if (!(dist < qd.r - 1e-6)) return null;
-  return {
-    overlapCm: Math.max(1, Math.round(qd.r - dist)),
-  };
+  return _geoCircleRectOverlap(qd.cx, qd.cy, qd.r, clipped.rect);
 }
 
 export function measureGap(a, b) {

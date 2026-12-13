@@ -100,6 +100,48 @@ function _stoNextId(prefix = 'proj') {
   return `${prefix}_${Date.now().toString(36)}_${_stoIdSeq}_${rand}`;
 }
 
+const _stoLayerKeys = Object.freeze([
+  'grid',
+  'dimensions',
+  'clearances',
+  'frontMargins',
+  'semiFixed',
+  'conflicts',
+  'gauge',
+]);
+
+function _stoNormalizePreferences(raw) {
+  if (!_stoIsPlainObject(raw)) return null;
+  const out = {};
+  if (_stoIsPlainObject(raw.layers)) {
+    const layers = {};
+    for (const key of _stoLayerKeys) {
+      if (typeof raw.layers[key] === 'boolean') {
+        layers[key] = raw.layers[key];
+      }
+    }
+    if (Object.keys(layers).length > 0) {
+      out.layers = layers;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function _stoNormalizeSnapshots(raw, validProjectIds = null) {
+  if (!_stoIsPlainObject(raw)) return null;
+  const out = {};
+  for (const [projId, variantsSnap] of Object.entries(raw)) {
+    if (validProjectIds && !validProjectIds.has(projId)) continue;
+    if (!Array.isArray(variantsSnap)) continue;
+    out[projId] = variantsSnap.map((placements) => (
+      Array.isArray(placements)
+        ? _stoClone(placements.filter((p) => _stoIsPlainObject(p)))
+        : []
+    ));
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 export function createProjectStore(storageAdapter) {
   const adapter = storageAdapter
     && typeof storageAdapter.getItem === 'function'
@@ -149,11 +191,16 @@ export function createProjectStore(storageAdapter) {
 
     const hasActive = projects.some((p) => p.id === parsed.active_project_id);
     const activeProjectId = hasActive ? parsed.active_project_id : projects[0].id;
+    const validIds = new Set(projects.map((p) => p.id));
+    const preferences = _stoNormalizePreferences(parsed.preferences);
+    const snapshots = _stoNormalizeSnapshots(parsed.snapshots, validIds);
     const catalog = {
       schema_version: _stoSchemaVersion,
       active_project_id: activeProjectId,
       projects,
     };
+    if (preferences) catalog.preferences = preferences;
+    if (snapshots) catalog.snapshots = snapshots;
 
     if (!hasActive || projects.length !== parsed.projects.length) {
       return _writeCatalog(catalog);
@@ -210,6 +257,9 @@ export function createProjectStore(storageAdapter) {
     copy.updated_at = new Date().toISOString();
     catalog.projects.push(copy);
     catalog.active_project_id = copy.id;
+    if (catalog.snapshots && Array.isArray(catalog.snapshots[source.id])) {
+      catalog.snapshots[copy.id] = _stoClone(catalog.snapshots[source.id]);
+    }
     _writeCatalog(catalog);
     return _stoClone(copy);
   }
@@ -238,7 +288,42 @@ export function createProjectStore(storageAdapter) {
     if (catalog.active_project_id === projectId) {
       catalog.active_project_id = catalog.projects[0].id;
     }
+    if (catalog.snapshots && Object.prototype.hasOwnProperty.call(catalog.snapshots, projectId)) {
+      delete catalog.snapshots[projectId];
+      if (Object.keys(catalog.snapshots).length === 0) {
+        delete catalog.snapshots;
+      }
+    }
     return _writeCatalog(catalog);
+  }
+
+  function savePreferences(prefs) {
+    const catalog = loadAll();
+    const merged = {
+      ...(catalog.preferences || {}),
+      ...(_stoIsPlainObject(prefs) ? prefs : {}),
+    };
+    const normalized = _stoNormalizePreferences(merged);
+    if (normalized) {
+      catalog.preferences = normalized;
+    } else {
+      delete catalog.preferences;
+    }
+    _writeCatalog(catalog);
+    return _stoClone(catalog.preferences || {});
+  }
+
+  function saveSnapshots(snapshots) {
+    const catalog = loadAll();
+    const validIds = new Set(catalog.projects.map((p) => p.id));
+    const normalized = _stoNormalizeSnapshots(snapshots, validIds);
+    if (normalized) {
+      catalog.snapshots = normalized;
+    } else {
+      delete catalog.snapshots;
+    }
+    _writeCatalog(catalog);
+    return _stoClone(catalog.snapshots || {});
   }
 
   function exportProjectJson(projectOrId) {
@@ -306,6 +391,8 @@ export function createProjectStore(storageAdapter) {
     duplicateProject,
     deleteProject,
     setActive,
+    savePreferences,
+    saveSnapshots,
     exportProjectJson,
     importProjectJson,
   };

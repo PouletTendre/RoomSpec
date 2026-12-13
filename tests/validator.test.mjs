@@ -658,6 +658,112 @@ test('validateVariant clamps surface_meubles_cm2 to surface_utile_cm2 and respec
   assert.equal(report.metrics.surface_libre_pct, 0);
 });
 
+test('validateVariant uses canonical Goulot étroit wording in issues and scoreBreakdown', () => {
+  const plan = {
+    piece: { largeur: 300, profondeur: 200 },
+    meubles: [{ id: 'table', largeur: 100, profondeur: 80, rotations: [0] }],
+  };
+  const report = validateVariant(plan, {
+    placements: [{ id: 'table', x: 30, y: 80, rotation: 0, face_avant: 'sud' }],
+  });
+
+  const np = report.issues.find((i) => i.code === 'narrow_passage');
+  assert.ok(np);
+  assert.match(np.message, /^Goulot étroit de 30 cm\b/);
+  assert.doesNotMatch(np.message, /Passage étroit/i);
+  const bd = report.scoreBreakdown.find((b) => b.code === 'narrow_passage');
+  assert.ok(bd);
+  assert.match(bd.label, /^Goulot étroit\b/);
+  assert.doesNotMatch(bd.label, /Passage étroit/i);
+});
+
+test('validateVariant emits explicit errors for invalid/missing placement id and non-finite x/y coordinates', () => {
+  const plan = {
+    piece: { largeur: 400, profondeur: 300 },
+    meubles: [{ id: 'canape', largeur: 200, profondeur: 90, rotations: [0] }],
+  };
+
+  // Extra invalid placement entries (null, missing id, non-string id) must emit unknown_furniture errors
+  const badIdReport = validateVariant(plan, {
+    placements: [
+      { id: 'canape', x: 0, y: 0, rotation: 0, face_avant: 'sud' },
+      null,
+      { id: '', x: 10, y: 10, rotation: 0, face_avant: 'sud' },
+      { id: 42, x: 10, y: 10, rotation: 0, face_avant: 'sud' },
+    ],
+  });
+  assert.equal(badIdReport.status, 'invalide');
+  assert.ok(badIdReport.score <= 49);
+  assert.equal(badIdReport.issues.filter((i) => i.code === 'unknown_furniture').length, 3);
+
+  // Non-finite x/y must emit explicit error (cannot bypass bounds/collision checks)
+  for (const badPlacement of [
+    { id: 'canape', x: Number.NaN, y: 10, rotation: 0, face_avant: 'sud' },
+    { id: 'canape', x: 10, y: Number.POSITIVE_INFINITY, rotation: 0, face_avant: 'sud' },
+    { id: 'canape', rotation: 0, face_avant: 'sud' },
+    { id: 'canape', x: '10', y: 10, rotation: 0, face_avant: 'sud' },
+  ]) {
+    const rep = validateVariant(plan, { placements: [badPlacement] });
+    assert.equal(rep.status, 'invalide');
+    assert.ok(rep.errorCount >= 1);
+    assert.ok(rep.score <= 49);
+    assert.ok(Number.isFinite(rep.metrics.surface_meubles_cm2));
+  }
+});
+
+test('validateVariant wall occlusion: wall-flush sofa between coffee table and wall prevents false wall narrow_passage', () => {
+  const plan = {
+    piece: { largeur: 400, profondeur: 300 },
+    meubles: [
+      { id: 'canape', largeur: 200, profondeur: 45, rotations: [0] },
+      { id: 'table_basse', largeur: 120, profondeur: 50, rotations: [0] },
+      { id: 'tapis', largeur: 200, profondeur: 140, rotations: [0], au_sol: true },
+    ],
+  };
+
+  // canape flush against north wall (y=0..45, x=100..300)
+  // table_basse at (140, 65): 20 cm from canape, 65 cm from mur_nord (occluded by canape!)
+  // tapis (au_sol: true) at (100, 140) near south/west/east walls (> 70 cm except north? irrelevant)
+  const report = validateVariant(plan, {
+    placements: [
+      { id: 'canape', x: 100, y: 0, rotation: 0, face_avant: 'sud' },
+      { id: 'table_basse', x: 140, y: 65, rotation: 0, face_avant: 'sud' },
+      { id: 'tapis', x: 100, y: 140, rotation: 0, face_avant: 'sud' },
+    ],
+  });
+
+  const passages = report.issues.filter((i) => i.code === 'narrow_passage');
+  assert.equal(passages.length, 1);
+  assert.equal(passages[0].distanceCm, 20);
+  assert.ok(
+    (passages[0].furnitureId === 'canape' && passages[0].targetId === 'table_basse')
+    || (passages[0].furnitureId === 'table_basse' && passages[0].targetId === 'canape')
+  );
+  assert.equal(
+    passages.some((p) => p.furnitureId === 'table_basse' && p.targetId === 'mur_nord'),
+    false
+  );
+
+  // An au_sol rug flush against a wall must NOT occlude the wall behind another furniture piece
+  const rugPlan = {
+    piece: { largeur: 400, profondeur: 300 },
+    meubles: [
+      { id: 'tapis', largeur: 200, profondeur: 45, rotations: [0], au_sol: true },
+      { id: 'table_basse', largeur: 120, profondeur: 50, rotations: [0] },
+    ],
+  };
+  const rugReport = validateVariant(rugPlan, {
+    placements: [
+      { id: 'tapis', x: 100, y: 0, rotation: 0, face_avant: 'sud' },
+      { id: 'table_basse', x: 140, y: 65, rotation: 0, face_avant: 'sud' },
+    ],
+  });
+  assert.ok(
+    rugReport.issues.some((i) => i.code === 'narrow_passage' && i.furnitureId === 'table_basse' && i.targetId === 'mur_nord' && i.distanceCm === 65)
+  );
+});
+
+
 
 
 

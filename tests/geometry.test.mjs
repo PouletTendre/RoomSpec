@@ -494,3 +494,21 @@ test('computeUsableArea computes exact union when zones_interdites and fixes ove
   // Total excluded = 17500 + 900 + 1200 = 19600 => usable = 120000 - 19600 = 100400
   assert.equal(computeUsableArea(plan), 100400);
 });
+
+test('intersectCircleRect detects full circle vs AABB collisions accurately', async () => {
+  const { intersectCircleRect } = await import('../src/geometry.js');
+  const rect = { x: 100, y: 100, w: 80, h: 60 };
+
+  // Tangent contact (distance = 35 = r) -> null
+  assert.equal(intersectCircleRect({ cx: 65, cy: 130, r: 35 }, rect), null);
+  // Disjoint -> null
+  assert.equal(intersectCircleRect({ cx: 40, cy: 130, r: 35 }, rect), null);
+  // 1 cm penetration -> overlapCm: 1
+  assert.deepEqual(intersectCircleRect({ cx: 66, cy: 130, r: 35 }, rect), { overlapCm: 1 });
+  // Circle center inside rect -> overlapCm: r
+  assert.deepEqual(intersectCircleRect({ cx: 140, cy: 130, r: 45 }, rect), { overlapCm: 45 });
+  // Degenerate inputs -> null
+  assert.equal(intersectCircleRect({ cx: 140, cy: 130, r: 0 }, rect), null);
+  assert.equal(intersectCircleRect({ cx: 140, cy: 130, r: 35 }, { x: 0, y: 0, w: 0, h: 10 }), null);
+});
+

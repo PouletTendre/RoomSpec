@@ -38,6 +38,9 @@ test('scripts/build.mjs generates standalone roomspec.html with inline CSS, vali
   // Must parse cleanly as valid JavaScript
   assert.doesNotThrow(() => new Function(jsCode), 'Le JS assemblé doit être syntaxiquement valide');
 
+  // Inline SVG data-URI favicon prevents 404 console errors without external requests
+  assert.match(html, /<link\b[^>]*rel=["']icon["'][^>]*href=["']data:image\/svg\+xml,/i);
+
   // No external CDN/network URLs (only standard SVG XML namespace allowed)
   assert.doesNotMatch(html, /<link\b[^>]*rel\s*=\s*["']stylesheet["']/i);
   assert.doesNotMatch(html, /@import\s+url\(/i);

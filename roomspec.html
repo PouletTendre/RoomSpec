@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>RoomSpec — Planificateur d'aménagement</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%226%22%20fill%3D%22%231E293B%22%2F%3E%3Crect%20x%3D%226%22%20y%3D%226%22%20width%3D%2220%22%20height%3D%2220%22%20fill%3D%22%23FAFAF8%22%20stroke%3D%22%23FFFFFF%22%20stroke-width%3D%221.5%22%2F%3E%3Cpath%20d%3D%22M8%2024%20L18%2024%20A10%2010%200%200%200%208%2014%20Z%22%20fill%3D%22%232563EB%22%20fill-opacity%3D%220.25%22%20stroke%3D%22%232563EB%22%20stroke-width%3D%221.5%22%2F%3E%3C%2Fsvg%3E" />
   <style>
 :root {
   --rs-bg: #F3F3EE;
@@ -1199,6 +1200,21 @@ function getFurnitureBoxes(meuble, placement) {
   };
 }
 
+function _geoWallPoint(W, H, mur, offset) {
+  switch (mur) {
+    case 'nord':
+      return { x: offset, y: 0 };
+    case 'sud':
+      return { x: offset, y: H };
+    case 'ouest':
+      return { x: 0, y: offset };
+    case 'est':
+      return { x: W, y: offset };
+    default:
+      throw new Error(`Mur inconnu: ${mur}`);
+  }
+}
+
 function _geoWallBandRect(W, H, mur, offset, length, depth, inset = 0) {
   switch (mur) {
     case 'nord':
@@ -1216,18 +1232,9 @@ function _geoWallBandRect(W, H, mur, offset, length, depth, inset = 0) {
 
 function _geoMakeQuarterDisk(W, H, mur, hingePos, r, towardEnd) {
   const spanStart = towardEnd ? hingePos : hingePos - r;
-  switch (mur) {
-    case 'nord':
-      return { cx: hingePos, cy: 0, r, box: { x: spanStart, y: 0, w: r, h: r } };
-    case 'sud':
-      return { cx: hingePos, cy: H, r, box: { x: spanStart, y: H - r, w: r, h: r } };
-    case 'ouest':
-      return { cx: 0, cy: hingePos, r, box: { x: 0, y: spanStart, w: r, h: r } };
-    case 'est':
-      return { cx: W, cy: hingePos, r, box: { x: W - r, y: spanStart, w: r, h: r } };
-    default:
-      throw new Error(`Mur inconnu: ${mur}`);
-  }
+  const { x: cx, y: cy } = _geoWallPoint(W, H, mur, hingePos);
+  const box = _geoWallBandRect(W, H, mur, spanStart, r, r, 0);
+  return { cx, cy, r, box };
 }
 
 function getFixedGeometry(piece, fix) {
@@ -1239,18 +1246,9 @@ function getFixedGeometry(piece, fix) {
   const e = fix.epaisseur || 0;
   const mt = fix.marge_thermique || 0;
 
-  let wallSegment;
-  if (mur === 'nord') {
-    wallSegment = { x1: o, y1: 0, x2: o + L, y2: 0 };
-  } else if (mur === 'sud') {
-    wallSegment = { x1: o, y1: H, x2: o + L, y2: H };
-  } else if (mur === 'ouest') {
-    wallSegment = { x1: 0, y1: o, x2: 0, y2: o + L };
-  } else if (mur === 'est') {
-    wallSegment = { x1: W, y1: o, x2: W, y2: o + L };
-  } else {
-    throw new Error(`Mur inconnu: ${mur}`);
-  }
+  const p1 = _geoWallPoint(W, H, mur, o);
+  const p2 = _geoWallPoint(W, H, mur, o + L);
+  const wallSegment = { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y };
 
   const bodyRect = e > 0 ? _geoWallBandRect(W, H, mur, o, L, e, 0) : null;
   const thermalRect = mt > 0 ? _geoWallBandRect(W, H, mur, o, L, mt, e) : null;
@@ -1315,24 +1313,7 @@ function getSemiFixedGeometry(piece, semiFix) {
   const depthSize = Math.min(10, perpLen);
   const spanStart = Math.max(0, Math.min(wallLen - bandSize, o - 5));
   const accessRect = _geoWallBandRect(W, H, mur, spanStart, bandSize, depthSize, 0);
-
-  let x;
-  let y;
-  if (mur === 'nord') {
-    x = o;
-    y = 0;
-  } else if (mur === 'sud') {
-    x = o;
-    y = H;
-  } else if (mur === 'ouest') {
-    x = 0;
-    y = o;
-  } else if (mur === 'est') {
-    x = W;
-    y = o;
-  } else {
-    throw new Error(`Mur inconnu: ${mur}`);
-  }
+  const { x, y } = _geoWallPoint(W, H, mur, o);
 
   return {
     ancrage: 'mur',
@@ -1357,17 +1338,27 @@ function intersectRects(a, b) {
   };
 }
 
+function _geoCircleRectOverlap(cx, cy, r, rect) {
+  const px = Math.max(rect.x, Math.min(cx, rect.x + rect.w));
+  const py = Math.max(rect.y, Math.min(cy, rect.y + rect.h));
+  const dist = Math.hypot(px - cx, py - cy);
+  if (!(dist < r - 1e-6)) return null;
+  return {
+    overlapCm: Math.max(1, Math.round(r - dist)),
+  };
+}
+
+function intersectCircleRect(circle, rect) {
+  if (!circle || !rect || !(circle.r > 0) || !(rect.w > 0) || !(rect.h > 0)) {
+    return null;
+  }
+  return _geoCircleRectOverlap(circle.cx, circle.cy, circle.r, rect);
+}
+
 function intersectRectQuarterDisk(rect, qd) {
   const clipped = intersectRects(rect, qd.box);
   if (!clipped) return null;
-  const c = clipped.rect;
-  const px = Math.max(c.x, Math.min(qd.cx, c.x + c.w));
-  const py = Math.max(c.y, Math.min(qd.cy, c.y + c.h));
-  const dist = Math.hypot(px - qd.cx, py - qd.cy);
-  if (!(dist < qd.r - 1e-6)) return null;
-  return {
-    overlapCm: Math.max(1, Math.round(qd.r - dist)),
-  };
+  return _geoCircleRectOverlap(qd.cx, qd.cy, qd.r, clipped.rect);
 }
 
 function measureGap(a, b) {
@@ -1508,7 +1499,7 @@ const _valRuleMeta = Object.freeze({
   front_margin_swing_overlap: { severity: 'warning', penalty: 6, title: 'Marge avant dans débattement' },
   window_obstruction: { severity: 'warning', penalty: 8, title: 'Obstruction fenêtre' },
   semi_fixed_blocked: { severity: 'warning', penalty: 8, title: 'Élément semi-fixe bloqué' },
-  narrow_passage: { severity: 'warning', penalty: 6, title: 'Passage étroit' },
+  narrow_passage: { severity: 'warning', penalty: 6, title: 'Goulot étroit' },
 });
 
 function _valMakeIssue(code, message, extra = {}) {
@@ -1726,8 +1717,29 @@ function validateVariant(plan, variant) {
   const seenIds = new Set();
   const placed = [];
 
-  for (const placement of placements) {
-    if (!placement || typeof placement.id !== 'string' || placement.id === '') continue;
+  for (let pIdx = 0; pIdx < placements.length; pIdx += 1) {
+    const placement = placements[pIdx];
+    if (
+      !placement
+      || typeof placement !== 'object'
+      || Array.isArray(placement)
+      || typeof placement.id !== 'string'
+      || placement.id.trim() === ''
+    ) {
+      const rawId = placement && typeof placement === 'object' && !Array.isArray(placement) && placement.id != null
+        ? String(placement.id).trim()
+        : '';
+      errors.push(
+        _valMakeIssue(
+          'unknown_furniture',
+          rawId
+            ? `Placement #${pIdx + 1} : identifiant de meuble invalide « ${rawId} ».`
+            : `Placement #${pIdx + 1} invalide : identifiant « id » manquant ou vide.`,
+          rawId ? { furnitureId: rawId } : {}
+        )
+      );
+      continue;
+    }
     const id = placement.id;
 
     if (seenIds.has(id)) {
@@ -1771,22 +1783,40 @@ function validateVariant(plan, variant) {
           { furnitureId: id }
         )
       );
-      if (!isCanonicalRotation) {
-        continue;
+    }
+
+    if (isCanonicalRotation) {
+      const expectedFaceAvant = CANONICAL_FACE_AVANT[placement.rotation];
+      if (placement.face_avant !== expectedFaceAvant) {
+        errors.push(
+          _valMakeIssue(
+            'face_avant_mismatch',
+            `Incohérence face_avant pour « ${id} » : reçu « ${placement.face_avant ?? 'aucune'} », attendu « ${expectedFaceAvant} » pour rotation ${placement.rotation}°.`,
+            { furnitureId: id }
+          )
+        );
       }
     }
 
-    const boxes = getFurnitureBoxes(meuble, placement);
-    if (placement.face_avant !== boxes.expectedFaceAvant) {
+    const hasValidCoords = typeof placement.x === 'number'
+      && Number.isFinite(placement.x)
+      && typeof placement.y === 'number'
+      && Number.isFinite(placement.y);
+    if (!hasValidCoords) {
       errors.push(
         _valMakeIssue(
-          'face_avant_mismatch',
-          `Incohérence face_avant pour « ${id} » : reçu « ${placement.face_avant ?? 'aucune'} », attendu « ${boxes.expectedFaceAvant} » pour rotation ${placement.rotation}°.`,
+          'out_of_bounds',
+          `Coordonnées (x, y) invalides ou non finies pour « ${id} » (x=${placement.x}, y=${placement.y}).`,
           { furnitureId: id }
         )
       );
     }
 
+    if (!isCanonicalRotation || !hasValidCoords) {
+      continue;
+    }
+
+    const boxes = getFurnitureBoxes(meuble, placement);
     placed.push({ meuble, placement, ...boxes });
   }
 
@@ -1834,7 +1864,7 @@ function validateVariant(plan, variant) {
     warnings.push(
       _valMakeIssue(
         'narrow_passage',
-        `Passage étroit de ${gap.distanceCm} cm entre « ${furnitureId} » et ${targetLabel} (< 70 cm).`,
+        `Goulot étroit de ${gap.distanceCm} cm entre « ${furnitureId} » et ${targetLabel} (< 70 cm).`,
         {
           furnitureId,
           targetId,
@@ -2021,7 +2051,13 @@ function validateVariant(plan, variant) {
     }
 
     if (!meuble.au_sol) {
-      const wallPassages = _valCollectWallPassages(solid, piece, staticObstacles);
+      const wallOccluders = [...staticObstacles];
+      for (const other of placed) {
+        if (other !== item && !other.meuble.au_sol) {
+          wallOccluders.push(other.solid);
+        }
+      }
+      const wallPassages = _valCollectWallPassages(solid, piece, wallOccluders);
       for (const { targetId, gap } of wallPassages) {
         recordPassage(id, targetId, targetId, gap);
       }
@@ -2190,19 +2226,37 @@ function _parStripBomAndTrim(text) {
 }
 
 function _parExtractFromFences(text) {
-  const closedRegex = /```([a-zA-Z0-9_-]*)[ \t]*(?:\r?\n)?([\s\S]*?)```/g;
-  const jsonBlocks = [];
-  const otherBlocks = [];
-  let match;
+  const closedJsonBlocks = [];
+  const closedJsonLikeOther = [];
+  let unclosedBlock = null;
+  let pos = 0;
 
-  while ((match = closedRegex.exec(text)) !== null) {
-    const lang = (match[1] || '').toLowerCase();
-    const content = _parStripBomAndTrim(match[2] || '');
-    if (lang === 'json' || lang === 'jsonc') {
-      jsonBlocks.push(content);
-    } else {
-      otherBlocks.push(content);
+  while (pos < text.length) {
+    const openIdx = text.indexOf('```', pos);
+    if (openIdx === -1) break;
+
+    const afterTicks = text.slice(openIdx + 3);
+    const headerMatch = /^([a-zA-Z0-9_-]*)[ \t]*(?:\r?\n)?/.exec(afterTicks);
+    const lang = (headerMatch?.[1] || '').toLowerCase();
+    const bodyStart = openIdx + 3 + (headerMatch ? headerMatch[0].length : 0);
+    const closeIdx = text.indexOf('```', bodyStart);
+
+    if (closeIdx === -1) {
+      unclosedBlock = {
+        lang,
+        content: _parStripBomAndTrim(text.slice(bodyStart)),
+      };
+      break;
     }
+
+    const content = _parStripBomAndTrim(text.slice(bodyStart, closeIdx));
+    if (lang === 'json' || lang === 'jsonc') {
+      closedJsonBlocks.push(content);
+    } else if (content.startsWith('{') || content.startsWith('[')) {
+      closedJsonLikeOther.push(content);
+    }
+
+    pos = closeIdx + 3;
   }
 
   const pickBest = (blocks) => {
@@ -2211,40 +2265,33 @@ function _parExtractFromFences(text) {
     return jsonLike !== undefined ? jsonLike : blocks[0];
   };
 
-  if (jsonBlocks.length > 0) {
-    return { candidate: pickBest(jsonBlocks), fromFence: true, unclosedFence: false };
+  if (closedJsonBlocks.length > 0) {
+    const best = pickBest(closedJsonBlocks);
+    if (best !== '' || !unclosedBlock) {
+      return { candidate: best, fromFence: true, unclosedFence: false };
+    }
   }
 
-  const otherJsonLike = otherBlocks.find((b) => b.startsWith('{') || b.startsWith('['));
-  if (otherJsonLike !== undefined) {
-    return { candidate: otherJsonLike, fromFence: true, unclosedFence: false };
-  }
-  if (otherBlocks.length > 0) {
-    return { candidate: otherBlocks[0], fromFence: true, unclosedFence: false };
+  if (closedJsonLikeOther.length > 0) {
+    return { candidate: closedJsonLikeOther[0], fromFence: true, unclosedFence: false };
   }
 
-  const unclosedMatch = /```(?:json|jsonc|[a-zA-Z0-9_-]*)?[ \t]*(?:\r?\n)?([\s\S]+)$/i.exec(text);
-  if (unclosedMatch) {
-    return {
-      candidate: _parStripBomAndTrim(unclosedMatch[1] || ''),
-      fromFence: true,
-      unclosedFence: true
-    };
+  if (unclosedBlock) {
+    return { candidate: unclosedBlock.content, fromFence: true, unclosedFence: true };
   }
 
   return null;
 }
 
-function _parScanBalancedFrom(text, startIdx) {
-  const stack = [];
+function _parWalkJsonText(text, startIdx, onCodeChar, onStringChar = null) {
   let inString = false;
   let escaped = false;
-  let mismatch = null;
 
   for (let i = startIdx; i < text.length; i++) {
     const ch = text[i];
 
     if (inString) {
+      if (onStringChar) onStringChar(ch, i);
       if (escaped) {
         escaped = false;
       } else if (ch === '\\') {
@@ -2257,9 +2304,24 @@ function _parScanBalancedFrom(text, startIdx) {
 
     if (ch === '"') {
       inString = true;
+      if (onStringChar) onStringChar(ch, i);
       continue;
     }
 
+    if (onCodeChar(ch, i) === false) {
+      return { stopped: true, index: i, inString };
+    }
+  }
+
+  return { stopped: false, index: text.length, inString };
+}
+
+function _parScanBalancedFrom(text, startIdx) {
+  const stack = [];
+  let mismatch = null;
+  let balancedEnd = -1;
+
+  const res = _parWalkJsonText(text, startIdx, (ch, i) => {
     if (ch === '{') {
       stack.push('}');
     } else if (ch === '[') {
@@ -2267,20 +2329,28 @@ function _parScanBalancedFrom(text, startIdx) {
     } else if (ch === '}' || ch === ']') {
       if (stack.length === 0) {
         mismatch = { expected: null, actual: ch, index: i };
-        return { balanced: false, endIdx: i, stack, inString, mismatch };
+        return false;
       }
       const expected = stack.pop();
       if (expected !== ch) {
         mismatch = { expected, actual: ch, index: i };
-        return { balanced: false, endIdx: i, stack, inString, mismatch };
+        return false;
       }
       if (stack.length === 0) {
-        return { balanced: true, endIdx: i, stack, inString, mismatch: null };
+        balancedEnd = i;
+        return false;
       }
     }
-  }
+    return true;
+  });
 
-  return { balanced: false, endIdx: text.length - 1, stack, inString, mismatch };
+  if (mismatch) {
+    return { balanced: false, endIdx: mismatch.index, stack, inString: res.inString, mismatch };
+  }
+  if (balancedEnd !== -1) {
+    return { balanced: true, endIdx: balancedEnd, stack, inString: false, mismatch: null };
+  }
+  return { balanced: false, endIdx: text.length - 1, stack, inString: res.inString, mismatch: null };
 }
 
 function _parLooksLikeJsonArrayStart(text, idx) {
@@ -2289,47 +2359,32 @@ function _parLooksLikeJsonArrayStart(text, idx) {
 }
 
 function _parStripTrailingCommas(text) {
-  let out = '';
-  let inString = false;
-  let escaped = false;
+  const out = [];
   let hadTrailingComma = false;
 
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-
-    if (inString) {
-      out += ch;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
+  _parWalkJsonText(
+    text,
+    0,
+    (ch, i) => {
+      if (ch === ',') {
+        let j = i + 1;
+        while (j < text.length && /\s/.test(text[j])) {
+          j++;
+        }
+        if (j < text.length && (text[j] === '}' || text[j] === ']')) {
+          hadTrailingComma = true;
+          return true;
+        }
       }
-      continue;
+      out.push(ch);
+      return true;
+    },
+    (ch) => {
+      out.push(ch);
     }
+  );
 
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      continue;
-    }
-
-    if (ch === ',') {
-      let j = i + 1;
-      while (j < text.length && /\s/.test(text[j])) {
-        j++;
-      }
-      if (j < text.length && (text[j] === '}' || text[j] === ']')) {
-        hadTrailingComma = true;
-        continue;
-      }
-    }
-
-    out += ch;
-  }
-
-  return { cleanedText: out, hadTrailingComma };
+  return { cleanedText: out.join(''), hadTrailingComma };
 }
 
 function _parTryQuickParse(text) {
@@ -2349,34 +2404,19 @@ function _parTryQuickParse(text) {
 }
 
 function _parDetectSyntaxHint(text) {
-  let inString = false;
-  let escaped = false;
-
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      continue;
-    }
+  let hint = null;
+  _parWalkJsonText(text, 0, (ch, i) => {
     if (ch === "'") {
-      return 'JSON malformé : guillemets simples détectés. Le format JSON exige des guillemets doubles (").';
+      hint = 'JSON malformé : guillemets simples détectés. Le format JSON exige des guillemets doubles (").';
+      return false;
     }
     if (ch === '/' && (text[i + 1] === '/' || text[i + 1] === '*')) {
-      return 'JSON malformé : les commentaires (// ou /* */) ne sont pas autorisés en JSON.';
+      hint = 'JSON malformé : les commentaires (// ou /* */) ne sont pas autorisés en JSON.';
+      return false;
     }
-  }
-
-  return null;
+    return true;
+  });
+  return hint;
 }
 
 function _parExtractJsonCandidate(cleaned) {
@@ -3680,6 +3720,48 @@ function _stoNextId(prefix = 'proj') {
   return `${prefix}_${Date.now().toString(36)}_${_stoIdSeq}_${rand}`;
 }
 
+const _stoLayerKeys = Object.freeze([
+  'grid',
+  'dimensions',
+  'clearances',
+  'frontMargins',
+  'semiFixed',
+  'conflicts',
+  'gauge',
+]);
+
+function _stoNormalizePreferences(raw) {
+  if (!_stoIsPlainObject(raw)) return null;
+  const out = {};
+  if (_stoIsPlainObject(raw.layers)) {
+    const layers = {};
+    for (const key of _stoLayerKeys) {
+      if (typeof raw.layers[key] === 'boolean') {
+        layers[key] = raw.layers[key];
+      }
+    }
+    if (Object.keys(layers).length > 0) {
+      out.layers = layers;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function _stoNormalizeSnapshots(raw, validProjectIds = null) {
+  if (!_stoIsPlainObject(raw)) return null;
+  const out = {};
+  for (const [projId, variantsSnap] of Object.entries(raw)) {
+    if (validProjectIds && !validProjectIds.has(projId)) continue;
+    if (!Array.isArray(variantsSnap)) continue;
+    out[projId] = variantsSnap.map((placements) => (
+      Array.isArray(placements)
+        ? _stoClone(placements.filter((p) => _stoIsPlainObject(p)))
+        : []
+    ));
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 function createProjectStore(storageAdapter) {
   const adapter = storageAdapter
     && typeof storageAdapter.getItem === 'function'
@@ -3729,11 +3811,16 @@ function createProjectStore(storageAdapter) {
 
     const hasActive = projects.some((p) => p.id === parsed.active_project_id);
     const activeProjectId = hasActive ? parsed.active_project_id : projects[0].id;
+    const validIds = new Set(projects.map((p) => p.id));
+    const preferences = _stoNormalizePreferences(parsed.preferences);
+    const snapshots = _stoNormalizeSnapshots(parsed.snapshots, validIds);
     const catalog = {
       schema_version: _stoSchemaVersion,
       active_project_id: activeProjectId,
       projects,
     };
+    if (preferences) catalog.preferences = preferences;
+    if (snapshots) catalog.snapshots = snapshots;
 
     if (!hasActive || projects.length !== parsed.projects.length) {
       return _writeCatalog(catalog);
@@ -3790,6 +3877,9 @@ function createProjectStore(storageAdapter) {
     copy.updated_at = new Date().toISOString();
     catalog.projects.push(copy);
     catalog.active_project_id = copy.id;
+    if (catalog.snapshots && Array.isArray(catalog.snapshots[source.id])) {
+      catalog.snapshots[copy.id] = _stoClone(catalog.snapshots[source.id]);
+    }
     _writeCatalog(catalog);
     return _stoClone(copy);
   }
@@ -3818,7 +3908,42 @@ function createProjectStore(storageAdapter) {
     if (catalog.active_project_id === projectId) {
       catalog.active_project_id = catalog.projects[0].id;
     }
+    if (catalog.snapshots && Object.prototype.hasOwnProperty.call(catalog.snapshots, projectId)) {
+      delete catalog.snapshots[projectId];
+      if (Object.keys(catalog.snapshots).length === 0) {
+        delete catalog.snapshots;
+      }
+    }
     return _writeCatalog(catalog);
+  }
+
+  function savePreferences(prefs) {
+    const catalog = loadAll();
+    const merged = {
+      ...(catalog.preferences || {}),
+      ...(_stoIsPlainObject(prefs) ? prefs : {}),
+    };
+    const normalized = _stoNormalizePreferences(merged);
+    if (normalized) {
+      catalog.preferences = normalized;
+    } else {
+      delete catalog.preferences;
+    }
+    _writeCatalog(catalog);
+    return _stoClone(catalog.preferences || {});
+  }
+
+  function saveSnapshots(snapshots) {
+    const catalog = loadAll();
+    const validIds = new Set(catalog.projects.map((p) => p.id));
+    const normalized = _stoNormalizeSnapshots(snapshots, validIds);
+    if (normalized) {
+      catalog.snapshots = normalized;
+    } else {
+      delete catalog.snapshots;
+    }
+    _writeCatalog(catalog);
+    return _stoClone(catalog.snapshots || {});
   }
 
   function exportProjectJson(projectOrId) {
@@ -3886,6 +4011,8 @@ function createProjectStore(storageAdapter) {
     duplicateProject,
     deleteProject,
     setActive,
+    savePreferences,
+    saveSnapshots,
     exportProjectJson,
     importProjectJson,
   };
@@ -4008,7 +4135,61 @@ function _svgRenderDimensions(plan) {
   const H = plan.piece.profondeur;
   const parts = ['<g data-layer="dimensions" pointer-events="none">'];
 
-  const topY = -38;
+  // Opening / wall element cotations packed into non-overlapping tiers
+  const tiersByWall = { nord: [], sud: [], ouest: [], est: [] };
+  const fixes = [...(plan.fixes || [])].sort((a, b) => {
+    const rank = (t) => (t === 'porte' || t === 'fenetre' ? 0 : 1);
+    return rank(a.type) - rank(b.type);
+  });
+
+  const fixDims = [];
+  for (const fix of fixes) {
+    const o = fix.offset;
+    const L = fix.largeur;
+    if (!(L > 0)) continue;
+    const mur = fix.mur;
+    const wallTiers = tiersByWall[mur];
+    if (!wallTiers) continue;
+
+    let tierIdx = 0;
+    while (
+      wallTiers[tierIdx]
+      && wallTiers[tierIdx].some(([s, e]) => Math.min(e, o + L) > Math.max(s, o))
+    ) {
+      tierIdx += 1;
+    }
+    if (!wallTiers[tierIdx]) wallTiers[tierIdx] = [];
+    wallTiers[tierIdx].push([o, o + L]);
+    const tierOffset = 14 + tierIdx * 12;
+
+    if (mur === 'nord') {
+      const y = -tierOffset;
+      fixDims.push(
+        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="${o}" y1="0" x2="${o}" y2="${y - 2}" /><line x1="${o + L}" y1="0" x2="${o + L}" y2="${y - 2}" /></g>`,
+        _svgRenderDimensionLine(o, y, o + L, y, `${L}`, -6)
+      );
+    } else if (mur === 'sud') {
+      const y = H + tierOffset;
+      fixDims.push(
+        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="${o}" y1="${H}" x2="${o}" y2="${y + 2}" /><line x1="${o + L}" y1="${H}" x2="${o + L}" y2="${y + 2}" /></g>`,
+        _svgRenderDimensionLine(o, y, o + L, y, `${L}`, 7)
+      );
+    } else if (mur === 'ouest') {
+      const x = -tierOffset;
+      fixDims.push(
+        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="0" y1="${o}" x2="${x - 2}" y2="${o}" /><line x1="0" y1="${o + L}" x2="${x - 2}" y2="${o + L}" /></g>`,
+        _svgRenderDimensionLine(x, o, x, o + L, `${L}`, -7, true)
+      );
+    } else if (mur === 'est') {
+      const x = W + tierOffset;
+      fixDims.push(
+        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="${W}" y1="${o}" x2="${x + 2}" y2="${o}" /><line x1="${W}" y1="${o + L}" x2="${x + 2}" y2="${o + L}" /></g>`,
+        _svgRenderDimensionLine(x, o, x, o + L, `${L}`, 8, true)
+      );
+    }
+  }
+
+  const topY = -(14 + Math.max(2, tiersByWall.nord.length) * 12);
   parts.push(
     `<g stroke="${_svgPalette.cotation}" stroke-width="0.5" stroke-dasharray="2 2" opacity="0.7">`,
     `<line x1="0" y1="0" x2="0" y2="${topY - 3}" />`,
@@ -4017,7 +4198,7 @@ function _svgRenderDimensions(plan) {
     _svgRenderDimensionLine(0, topY, W, topY, `${W} cm`, -7)
   );
 
-  const leftX = -38;
+  const leftX = -(14 + Math.max(2, tiersByWall.ouest.length) * 12);
   parts.push(
     `<g stroke="${_svgPalette.cotation}" stroke-width="0.5" stroke-dasharray="2 2" opacity="0.7">`,
     `<line x1="0" y1="0" x2="${leftX - 3}" y2="0" />`,
@@ -4026,51 +4207,7 @@ function _svgRenderDimensions(plan) {
     _svgRenderDimensionLine(leftX, 0, leftX, H, `${H} cm`, -8, true)
   );
 
-  // Opening / wall element cotations
-  const usedIntervals = { nord: [], sud: [], ouest: [], est: [] };
-  const fixes = [...(plan.fixes || [])].sort((a, b) => {
-    const rank = (t) => (t === 'porte' || t === 'fenetre' ? 0 : 1);
-    return rank(a.type) - rank(b.type);
-  });
-
-  for (const fix of fixes) {
-    const o = fix.offset;
-    const L = fix.largeur;
-    if (!(L > 0)) continue;
-    const mur = fix.mur;
-    if (!usedIntervals[mur]) continue;
-    const overlaps = usedIntervals[mur].some(([s, e]) => Math.min(e, o + L) > Math.max(s, o));
-    const tierOffset = overlaps ? 26 : 14;
-    if (!overlaps) usedIntervals[mur].push([o, o + L]);
-
-    if (mur === 'nord') {
-      const y = -tierOffset;
-      parts.push(
-        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="${o}" y1="0" x2="${o}" y2="${y - 2}" /><line x1="${o + L}" y1="0" x2="${o + L}" y2="${y - 2}" /></g>`,
-        _svgRenderDimensionLine(o, y, o + L, y, `${L}`, -6)
-      );
-    } else if (mur === 'sud') {
-      const y = H + tierOffset;
-      parts.push(
-        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="${o}" y1="${H}" x2="${o}" y2="${y + 2}" /><line x1="${o + L}" y1="${H}" x2="${o + L}" y2="${y + 2}" /></g>`,
-        _svgRenderDimensionLine(o, y, o + L, y, `${L}`, 7)
-      );
-    } else if (mur === 'ouest') {
-      const x = -tierOffset;
-      parts.push(
-        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="0" y1="${o}" x2="${x - 2}" y2="${o}" /><line x1="0" y1="${o + L}" x2="${x - 2}" y2="${o + L}" /></g>`,
-        _svgRenderDimensionLine(x, o, x, o + L, `${L}`, -7, true)
-      );
-    } else if (mur === 'est') {
-      const x = W + tierOffset;
-      parts.push(
-        `<g stroke="${_svgPalette.cotation}" stroke-width="0.4" opacity="0.55"><line x1="${W}" y1="${o}" x2="${x + 2}" y2="${o}" /><line x1="${W}" y1="${o + L}" x2="${x + 2}" y2="${o + L}" /></g>`,
-        _svgRenderDimensionLine(x, o, x, o + L, `${L}`, 8, true)
-      );
-    }
-  }
-
-  parts.push('</g>');
+  parts.push(...fixDims, '</g>');
   return parts.join('');
 }
 
@@ -4420,6 +4557,7 @@ function _svgRenderFurniture(plan, opts, layers) {
   const entries = [];
   for (const placement of placements) {
     if (!placement || !placement.id) continue;
+    if (!Number.isFinite(placement.x) || !Number.isFinite(placement.y)) continue;
     const meuble = byId.get(placement.id);
     if (!meuble) continue;
     const boxes = getFurnitureBoxes(meuble, placement);
@@ -4516,7 +4654,7 @@ function _svgFindFurnitureSolidRect(plan, opts, furnitureId) {
   if (!furnitureId || !opts.variant || !Array.isArray(opts.variant.placements)) return null;
   const meuble = (plan.meubles || []).find((m) => m && m.id === furnitureId);
   const placement = opts.variant.placements.find((p) => p && p.id === furnitureId);
-  if (!meuble || !placement) return null;
+  if (!meuble || !placement || !Number.isFinite(placement.x) || !Number.isFinite(placement.y)) return null;
   return getFurnitureBoxes(meuble, placement).solid;
 }
 
@@ -4760,8 +4898,30 @@ function renderComparisonSvg(plan, variants = [], reports = [], opts = {}) {
   const cardMargin = Number.isFinite(opts.margin) && opts.margin >= 0 ? opts.margin : 46;
   const sceneW = W + cardMargin * 2;
   const sceneH = H + cardMargin * 2;
-  const bannerH = Math.max(58, Math.round(sceneW * 0.12));
   const cardW = sceneW;
+  const titleSize = Math.max(11, Math.min(15, Math.round(cardW * 0.026)));
+  const metaSize = Math.max(10, Math.min(13, Math.round(cardW * 0.022)));
+  const badgeH = Math.round(metaSize * 1.65);
+
+  const needsCompactBanner = cardW < 360 || list.some((_v, idx) => {
+    const rep = Array.isArray(reports) ? reports[idx] : null;
+    const sm = _svgStatusMeta(rep?.status);
+    const bw = Math.min(128, Math.max(78, sm.label.length * metaSize * 0.68 + 16));
+    const freeStr = Number.isFinite(rep?.metrics?.surface_libre_pct)
+      ? `${rep.metrics.surface_libre_pct}% libre`
+      : '—% libre';
+    const countsStr = rep
+      ? `${rep.errorCount ?? 0} err. · ${rep.warningCount ?? 0} avert.`
+      : '';
+    if (!countsStr) return false;
+    const estFreeEnd = 14 + bw + 84 + freeStr.length * metaSize * 0.64;
+    const estCountsStart = cardW - 14 - countsStr.length * Math.max(9, metaSize - 1) * 0.62;
+    return estFreeEnd + 10 > estCountsStart;
+  });
+
+  const bannerH = needsCompactBanner
+    ? Math.max(76, Math.round(sceneW * 0.14))
+    : Math.max(58, Math.round(sceneW * 0.12));
   const cardH = sceneH + bannerH;
 
   const cols = Number.isInteger(opts.columns) && opts.columns > 0
@@ -4798,10 +4958,10 @@ function renderComparisonSvg(plan, variants = [], reports = [], opts = {}) {
       : '';
 
     const bannerY = sceneH;
-    const titleSize = Math.max(11, Math.min(15, Math.round(cardW * 0.026)));
-    const metaSize = Math.max(10, Math.min(13, Math.round(cardW * 0.022)));
     const badgeW = Math.min(128, Math.max(78, statusMeta.label.length * metaSize * 0.68 + 16));
-    const badgeH = Math.round(metaSize * 1.65);
+    const titleY = bannerY + Math.round(bannerH * (needsCompactBanner ? 0.22 : 0.34));
+    const metaY = bannerY + Math.round(bannerH * (needsCompactBanner ? 0.52 : 0.68));
+    const row3Y = bannerY + Math.round(bannerH * 0.80);
 
     const cardParts = [
       `<g data-variant-index="${idx}" transform="translate(${cx}, ${cy})" style="cursor:pointer">`,
@@ -4820,17 +4980,30 @@ function renderComparisonSvg(plan, variants = [], reports = [], opts = {}) {
       '</g>',
       `<rect x="1" y="${bannerY}" width="${cardW - 2}" height="${bannerH - 1}" rx="6" fill="#FFFFFF" />`,
       `<line x1="0" y1="${bannerY}" x2="${cardW}" y2="${bannerY}" stroke="#E2E8F0" stroke-width="1.2" />`,
-      `<text x="14" y="${bannerY + Math.round(bannerH * 0.34)}" dominant-baseline="central" font-family="${_svgSansFont}" font-size="${titleSize}" font-weight="700" fill="${_svgPalette.wall}">${_svgEscapeXml(title)}</text>`,
-      `<rect x="14" y="${bannerY + Math.round(bannerH * 0.68) - badgeH / 2}" width="${badgeW}" height="${badgeH}" rx="4" fill="${statusMeta.bg}" stroke="${statusMeta.stroke}" stroke-width="1" />`,
-      `<text x="${14 + badgeW / 2}" y="${bannerY + Math.round(bannerH * 0.68)}" text-anchor="middle" dominant-baseline="central" font-family="${_svgSansFont}" font-size="${metaSize}" font-weight="700" fill="${statusMeta.fg}">${_svgEscapeXml(statusMeta.label)}</text>`,
-      `<text x="${14 + badgeW + 12}" y="${bannerY + Math.round(bannerH * 0.68)}" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${metaSize}" font-weight="700" fill="${_svgPalette.wall}">${_svgEscapeXml(scoreText)}</text>`,
-      `<text x="${14 + badgeW + 84}" y="${bannerY + Math.round(bannerH * 0.68)}" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${metaSize}" fill="${_svgPalette.cotation}">${_svgEscapeXml(freePct)}</text>`,
+      `<text x="14" y="${titleY}" dominant-baseline="central" font-family="${_svgSansFont}" font-size="${titleSize}" font-weight="700" fill="${_svgPalette.wall}">${_svgEscapeXml(title)}</text>`,
+      `<rect x="14" y="${metaY - badgeH / 2}" width="${badgeW}" height="${badgeH}" rx="4" fill="${statusMeta.bg}" stroke="${statusMeta.stroke}" stroke-width="1" />`,
+      `<text x="${14 + badgeW / 2}" y="${metaY}" text-anchor="middle" dominant-baseline="central" font-family="${_svgSansFont}" font-size="${metaSize}" font-weight="700" fill="${statusMeta.fg}">${_svgEscapeXml(statusMeta.label)}</text>`,
+      `<text x="${14 + badgeW + 12}" y="${metaY}" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${metaSize}" font-weight="700" fill="${_svgPalette.wall}">${_svgEscapeXml(scoreText)}</text>`,
     ];
 
-    if (countsText) {
+    if (needsCompactBanner) {
       cardParts.push(
-        `<text x="${cardW - 14}" y="${bannerY + Math.round(bannerH * 0.68)}" text-anchor="end" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${Math.max(9, metaSize - 1)}" fill="${_svgPalette.cotation}">${_svgEscapeXml(countsText)}</text>`
+        `<text x="14" y="${row3Y}" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${Math.max(9.5, metaSize - 0.5)}" fill="${_svgPalette.cotation}">${_svgEscapeXml(freePct)}</text>`
       );
+      if (countsText) {
+        cardParts.push(
+          `<text x="${cardW - 14}" y="${row3Y}" text-anchor="end" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${Math.max(9, metaSize - 1)}" fill="${_svgPalette.cotation}">${_svgEscapeXml(countsText)}</text>`
+        );
+      }
+    } else {
+      cardParts.push(
+        `<text x="${14 + badgeW + 84}" y="${metaY}" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${metaSize}" fill="${_svgPalette.cotation}">${_svgEscapeXml(freePct)}</text>`
+      );
+      if (countsText) {
+        cardParts.push(
+          `<text x="${cardW - 14}" y="${metaY}" text-anchor="end" dominant-baseline="central" font-family="${_svgMonoFont}" font-size="${Math.max(9, metaSize - 1)}" fill="${_svgPalette.cotation}">${_svgEscapeXml(countsText)}</text>`
+        );
+      }
     }
 
     cardParts.push('</g>');
@@ -5018,6 +5191,14 @@ function _appEscapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+function _appEscapeAttr(value) {
+  return String(value ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\d ')
+    .replace(/\n/g, '\\a ');
+}
+
 function _appSlugify(text) {
   const cleaned = String(text ?? '')
     .normalize('NFD')
@@ -5118,7 +5299,13 @@ function _appDefaultFixe(type, piece, existingFixes) {
   };
 }
 
-function _appNormalizeFixe(fix, piece, prevFix = null) {
+function _appGondsCategory(gonds) {
+  if (gonds === 'aucun') return 'none';
+  if (gonds === 'double') return 'double';
+  return 'single';
+}
+
+function _appNormalizeFixe(fix, piece, prevFix = null, patch = null) {
   const mur = _appWalls.includes(fix.mur) ? fix.mur : 'nord';
   const type = _appFixeTypes.some((t) => t.value === fix.type) ? fix.type : 'porte';
   const wallLen = _appWallLength(piece, mur);
@@ -5141,28 +5328,50 @@ function _appNormalizeFixe(fix, piece, prevFix = null) {
   };
 
   if (type === 'porte' || type === 'fenetre') {
-    const typeChanged = prevFix && prevFix.type !== type;
+    const typeChanged = Boolean(prevFix && prevFix.type !== type);
     if (typeChanged) {
       base.epaisseur = 0;
     }
     const gonds = _appGondsModes.some((g) => g.value === fix.gonds)
       ? fix.gonds
       : (type === 'fenetre' ? 'double' : 'debut');
-    const gondsChanged = prevFix && prevFix.gonds !== gonds;
-    let deb = _appClampInt(
-      fix.debattement_interieur,
-      0,
-      300,
-      gonds === 'aucun' ? 0 : gonds === 'double' ? Math.round(largeur / 2) : largeur
-    );
+    const prevWasOpening = Boolean(prevFix && (prevFix.type === 'porte' || prevFix.type === 'fenetre'));
+    const gondsCategoryChanged = prevWasOpening
+      && _appGondsCategory(prevFix.gonds) !== _appGondsCategory(gonds);
+    const hasExplicitDeb = patch
+      ? Object.prototype.hasOwnProperty.call(patch, 'debattement_interieur')
+      : false;
+    const defaultDeb = gonds === 'aucun'
+      ? 0
+      : gonds === 'double'
+        ? Math.round(largeur / 2)
+        : largeur;
+
+    let deb;
     if (gonds === 'aucun') {
       deb = 0;
-    } else if (gondsChanged || typeChanged || fix.debattement_interieur === undefined) {
-      deb = gonds === 'double' ? Math.round(largeur / 2) : largeur;
+    } else if (
+      (!hasExplicitDeb && (gondsCategoryChanged || (prevFix && !prevWasOpening)))
+      || fix.debattement_interieur === undefined
+      || fix.debattement_interieur === null
+    ) {
+      deb = defaultDeb;
+    } else {
+      deb = _appClampInt(fix.debattement_interieur, 0, 300, defaultDeb);
     }
-    const allege = type === 'porte'
-      ? 0
-      : _appClampInt(fix.allege, 0, 250, typeChanged ? 90 : 90);
+
+    const hasExplicitAllege = patch
+      ? Object.prototype.hasOwnProperty.call(patch, 'allege')
+      : false;
+    let allege = 0;
+    if (type === 'fenetre') {
+      if (prevFix && prevFix.type === 'porte' && !hasExplicitAllege && !(fix.allege > 0)) {
+        allege = 90;
+      } else {
+        allege = _appClampInt(fix.allege, 0, 250, 90);
+      }
+    }
+
     return {
       ...base,
       gonds,
@@ -5630,19 +5839,17 @@ function _appBuildFixesHtml(plan, state) {
 
 function _appBuildSemiFixesHtml(plan, state) {
   const items = plan.semi_fixes || [];
+  const datalistId = 'rs-semi-fixe-types';
+  const presetOpts = _appSemiFixeTypes
+    .map((t) => `<option value="${_appEscapeHtml(t.value)}">${_appEscapeHtml(t.label)}</option>`)
+    .join('');
+
   const cards = items.length === 0
     ? '<p class="rs-empty-hint">Aucun élément semi-fixe (prise fibre, électrique, eau, plafonnier).</p>'
     : items
       .map((sf) => {
         const isSel = _appIsSelected(state, 'semi_fixe', sf.id);
         const ancrage = sf.ancrage || (sf.mur ? 'mur' : 'coordonnees');
-        const typeOpts = _appSemiFixeTypes
-          .map((t) => `<option value="${t.value}"${sf.type === t.value ? ' selected' : ''}>${_appEscapeHtml(t.label)}</option>`)
-          .join('');
-        const hasKnownType = _appSemiFixeTypes.some((t) => t.value === sf.type);
-        const customTypeOpt = !hasKnownType && sf.type
-          ? `<option value="${_appEscapeHtml(sf.type)}" selected>${_appEscapeHtml(sf.type)}</option>`
-          : '';
 
         let posFields = '';
         if (ancrage === 'mur') {
@@ -5694,7 +5901,7 @@ function _appBuildSemiFixesHtml(plan, state) {
               </label>
               <label class="rs-field">
                 <span class="rs-field-label">Type</span>
-                <select class="rs-select" data-entity="semi_fixe" data-id="${_appEscapeHtml(sf.id)}" data-prop="type">${typeOpts}${customTypeOpt}</select>
+                <input class="rs-input rs-input-mono" type="text" list="${datalistId}" value="${_appEscapeHtml(sf.type || '')}" data-entity="semi_fixe" data-id="${_appEscapeHtml(sf.id)}" data-prop="type" placeholder="Ex. prise_fibre" />
               </label>
               <label class="rs-field">
                 <span class="rs-field-label">Ancrage</span>
@@ -5731,6 +5938,7 @@ function _appBuildSemiFixesHtml(plan, state) {
         <span>4. Éléments semi-fixes (${items.length})</span>
       </summary>
       <div class="rs-section-body">
+        <datalist id="${datalistId}">${presetOpts}</datalist>
         <div class="rs-section-actions">
           <button type="button" class="rs-btn rs-btn-sm" data-action="add-semi-fixe">+ Ajouter un semi-fixe</button>
         </div>
@@ -5923,7 +6131,6 @@ function _appBuildFooterHtml(state) {
     </div>`;
 }
 
-const _appSnapshotStorageKey = 'roomspec:v1:snapshots';
 const _appMaxUndoSteps = 50;
 
 function _appStatusBadgeInfo(status) {
@@ -6053,13 +6260,6 @@ function _appBuildAiSlotHtml(state) {
     </div>`;
 }
 
-function _appCircleIntersectsRect(cx, cy, r, rect) {
-  const px = Math.max(rect.x, Math.min(cx, rect.x + rect.w));
-  const py = Math.max(rect.y, Math.min(cy, rect.y + rect.h));
-  const dist = Math.hypot(cx - px, cy - py);
-  return dist < r - 1e-6;
-}
-
 function _appDoesGaugeCollide(plan, variant, gauge) {
   if (!plan || !gauge) return false;
   const W = plan.piece.largeur;
@@ -6072,14 +6272,15 @@ function _appDoesGaugeCollide(plan, variant, gauge) {
   if (gx < r - 1e-6 || gy < r - 1e-6 || gx > W - r + 1e-6 || gy > H - r + 1e-6) {
     return true;
   }
+  const circle = { cx: gx, cy: gy, r };
   for (const z of plan.zones_interdites || []) {
-    if (_appCircleIntersectsRect(gx, gy, r, { x: z.x, y: z.y, w: z.largeur, h: z.profondeur })) {
+    if (intersectCircleRect(circle, { x: z.x, y: z.y, w: z.largeur, h: z.profondeur })) {
       return true;
     }
   }
   for (const fix of plan.fixes || []) {
     const geom = getFixedGeometry(plan.piece, fix);
-    if (geom.bodyRect && _appCircleIntersectsRect(gx, gy, r, geom.bodyRect)) {
+    if (geom.bodyRect && intersectCircleRect(circle, geom.bodyRect)) {
       return true;
     }
   }
@@ -6088,7 +6289,7 @@ function _appDoesGaugeCollide(plan, variant, gauge) {
     const meuble = byId.get(p.id);
     if (!meuble || meuble.au_sol) continue;
     const solid = getFurnitureBoxes(meuble, p).solid;
-    if (_appCircleIntersectsRect(gx, gy, r, solid)) {
+    if (intersectCircleRect(circle, solid)) {
       return true;
     }
   }
@@ -6195,7 +6396,7 @@ function _appBuildVariantToolbarHtml(state, hist) {
       { key: 'frontMargins', label: 'Marges avant' },
       { key: 'semiFixed', label: 'Semi-fixes' },
       { key: 'conflicts', label: 'Conflits' },
-      { key: 'gauge', label: 'Jauge 70/90 cm' },
+      { key: 'gauge', label: 'Jauge de passage (70/90 cm)' },
     ];
   const checkboxes = defs
     .map((d) => `<label class="rs-check-label"><input type="checkbox" data-layer-toggle="${d.key}"${layers[d.key] ? ' checked' : ''} /><span>${_appEscapeHtml(d.label)}</span></label>`)
@@ -6433,7 +6634,6 @@ function _appBuildVariantInspectorHtml(state) {
         <strong>${_appEscapeHtml(meuble.nom || meuble.id)}</strong>
         <div class="rs-item-id-tag">${meuble.largeur}×${meuble.profondeur} cm · h=${meuble.hauteur ?? 75} cm${meuble.au_sol ? ' · au sol' : ''}</div>
       </div>
-      <button type="button" class="rs-btn rs-btn-sm" data-action="variant-reset-furniture" data-id="${_appEscapeHtml(selId)}">Réinit. meuble</button>
     </div>
     <div class="rs-grid-2">
       <label class="rs-field">
@@ -6650,31 +6850,12 @@ function initApp(rootEl, adapters = {}) {
   let catalog = store.loadAll();
   const initialProject = catalog.projects.find((p) => p.id === catalog.active_project_id) || catalog.projects[0];
 
-  function _loadSnapshotsStore() {
-    try {
-      if (resolved.storage && typeof resolved.storage.getItem === 'function') {
-        const raw = resolved.storage.getItem(_appSnapshotStorageKey);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            return parsed;
-          }
-        }
-      }
-    } catch {
-      // Ignore malformed snapshot store
-    }
-    return {};
-  }
-
-  const _snapshotStore = _loadSnapshotsStore();
+  const _snapshotStore = _appClone(catalog.snapshots || {});
   const _historyByVariant = new Map();
 
   function _persistSnapshotsStore() {
     try {
-      if (resolved.storage && typeof resolved.storage.setItem === 'function') {
-        resolved.storage.setItem(_appSnapshotStorageKey, JSON.stringify(_snapshotStore));
-      }
+      store.saveSnapshots(_snapshotStore);
     } catch {
       // Ignore storage write errors for auxiliary snapshot store
     }
@@ -6729,19 +6910,22 @@ function initApp(rootEl, adapters = {}) {
 
   _ensureProjectSnapshots(initialProject);
 
+  const initialLayers = {
+    grid: true,
+    dimensions: true,
+    clearances: true,
+    frontMargins: true,
+    semiFixed: true,
+    conflicts: true,
+    gauge: false,
+    ...(catalog.preferences?.layers || {}),
+  };
+
   const state = {
     catalog,
     activeProject: initialProject,
     activeView: 'base',
-    layers: {
-      grid: true,
-      dimensions: true,
-      clearances: true,
-      frontMargins: true,
-      semiFixed: true,
-      conflicts: true,
-      gauge: false,
-    },
+    layers: initialLayers,
     selected: null,
     projectDialog: null,
     feedback: null,
@@ -6758,7 +6942,7 @@ function initApp(rootEl, adapters = {}) {
       highlightedIssueIndex: null,
       snap: { enabled: true, gridStep: 5 },
       gauge: {
-        enabled: false,
+        enabled: Boolean(initialLayers.gauge),
         x: Math.round(initialProject.plan.piece.largeur / 2),
         y: Math.round(initialProject.plan.piece.profondeur / 2),
         diameter: 70,
@@ -6933,11 +7117,17 @@ function initApp(rootEl, adapters = {}) {
 
   function _saveActiveProject(targets = ['svg', 'footer', 'metrics', 'nav', 'printHeader', 'slots']) {
     const saved = store.saveProject(state.activeProject);
-    const nextCatalog = store.loadAll();
-    _syncActiveFromCatalog(nextCatalog);
     state.activeProject = saved;
     const idx = state.catalog.projects.findIndex((p) => p.id === saved.id);
-    if (idx >= 0) state.catalog.projects[idx] = saved;
+    if (idx >= 0) {
+      state.catalog.projects[idx] = saved;
+    } else {
+      state.catalog.projects.push(saved);
+    }
+    if (!state.catalog.projects.some((p) => p.id === state.catalog.active_project_id)) {
+      state.catalog.active_project_id = saved.id;
+    }
+    _ensureProjectSnapshots(saved);
     _renderTargeted(targets);
     return _appClone(saved);
   }
@@ -6947,7 +7137,7 @@ function initApp(rootEl, adapters = {}) {
       return state.activeView;
     }
     state.activeView = view;
-    _renderTargeted(['nav', 'views', 'slots']);
+    _renderTargeted(['nav', 'views', 'printHeader', 'slots']);
     return state.activeView;
   }
 
@@ -7226,7 +7416,7 @@ function initApp(rootEl, adapters = {}) {
       nextId = res.id;
     }
 
-    const updated = _appNormalizeFixe({ ...current, ...patch, id: nextId }, plan.piece, current);
+    const updated = _appNormalizeFixe({ ...current, ...patch, id: nextId }, plan.piece, current, patch);
     plan.fixes[idx] = updated;
     if (state.selected && state.selected.kind === 'fixe' && state.selected.id === id) {
       state.selected = { kind: 'fixe', id: updated.id };
@@ -7428,6 +7618,7 @@ function initApp(rootEl, adapters = {}) {
     }
 
     let nextId = current.id;
+    let renamedSnapshots = false;
     if (patch.id !== undefined && patch.id !== current.id) {
       const res = _renameInCollection(plan.meubles, current.id, patch.id);
       if (!res.ok) {
@@ -7438,8 +7629,33 @@ function initApp(rootEl, adapters = {}) {
       nextId = res.id;
       for (const variant of state.activeProject.variantes || []) {
         for (const p of variant.placements || []) {
-          if (p.id === current.id) p.id = nextId;
+          if (p && p.id === current.id) p.id = nextId;
         }
+      }
+      const projSnaps = _snapshotStore[state.activeProject.id];
+      if (Array.isArray(projSnaps)) {
+        for (const snapArr of projSnaps) {
+          for (const p of snapArr || []) {
+            if (p && p.id === current.id) {
+              p.id = nextId;
+              renamedSnapshots = true;
+            }
+          }
+        }
+      }
+      const histPrefix = `${state.activeProject.id}:`;
+      for (const [key, hist] of _historyByVariant.entries()) {
+        if (!key.startsWith(histPrefix)) continue;
+        for (const stack of [hist.undo, hist.redo]) {
+          for (const placementsList of stack) {
+            for (const p of placementsList || []) {
+              if (p && p.id === current.id) p.id = nextId;
+            }
+          }
+        }
+      }
+      if (state.variantsView.selectedFurnitureId === current.id) {
+        state.variantsView.selectedFurnitureId = nextId;
       }
     }
 
@@ -7449,8 +7665,11 @@ function initApp(rootEl, adapters = {}) {
     const targets = opts.preserveSidebar
       ? ['nav', 'slots']
       : ['sidebar', 'nav', 'slots'];
-    _saveActiveProject(targets);
-    return { ok: true, item: _appClone(updated) };
+    const saved = _saveActiveProject(targets);
+    if (renamedSnapshots) {
+      _persistSnapshotsStore();
+    }
+    return { ok: true, item: _appClone(updated), project: saved };
   }
 
   function duplicateFurniture(id) {
@@ -7480,7 +7699,9 @@ function initApp(rootEl, adapters = {}) {
 
   function _updateCardLiveLabel(entity, id) {
     if (!_hasRichDom(rootEl)) return;
-    const card = rootEl.querySelector(`[data-card-kind="${entity}"][data-card-id="${id}"]`);
+    const card = rootEl.querySelector(
+      `[data-card-kind="${_appEscapeAttr(entity)}"][data-card-id="${_appEscapeAttr(id)}"]`
+    );
     if (!card) return;
     const titleEl = card.querySelector('[data-card-title]');
     if (!titleEl) return;
@@ -7533,6 +7754,10 @@ function initApp(rootEl, adapters = {}) {
       return;
     }
 
+    if (entity === 'semi_fixe' && prop === 'type' && !commit && String(el.value).trim() === '') {
+      return;
+    }
+
     const isBool = el.type === 'checkbox';
     const isNum = el.type === 'number';
     let value = isBool ? Boolean(el.checked) : el.value;
@@ -7563,9 +7788,11 @@ function initApp(rootEl, adapters = {}) {
 
   function _syncSidebarCardInputs(entity, id, patch) {
     if (!_hasRichDom(rootEl)) return;
+    const escEntity = _appEscapeAttr(entity);
+    const escId = _appEscapeAttr(id);
     for (const [prop, val] of Object.entries(patch)) {
       const inp = rootEl.querySelector(
-        `[data-entity="${entity}"][data-id="${id}"][data-prop="${prop}"]`
+        `[data-entity="${escEntity}"][data-id="${escId}"][data-prop="${_appEscapeAttr(prop)}"]`
       );
       if (inp && String(inp.value) !== String(val)) {
         inp.value = String(val);
@@ -7575,7 +7802,9 @@ function initApp(rootEl, adapters = {}) {
 
   function _revealSelectedCard(sel) {
     if (!_hasRichDom(rootEl) || !sel) return;
-    const card = rootEl.querySelector(`[data-card-kind="${sel.kind}"][data-card-id="${sel.id}"]`);
+    const card = rootEl.querySelector(
+      `[data-card-kind="${_appEscapeAttr(sel.kind)}"][data-card-id="${_appEscapeAttr(sel.id)}"]`
+    );
     if (!card) return;
     const section = card.closest?.('details.rs-section');
     if (section) section.open = true;
@@ -7590,6 +7819,7 @@ function initApp(rootEl, adapters = {}) {
     if (layerKey === 'gauge') {
       state.variantsView.gauge.enabled = Boolean(enabled);
     }
+    store.savePreferences({ layers: state.layers });
     _renderTargeted(['toolbar', 'svg', 'variantToolbar', 'variantStage']);
     return _appClone(state.layers);
   }
@@ -7612,7 +7842,7 @@ function initApp(rootEl, adapters = {}) {
 
     if (kind === 'meuble') {
       const variant = _getActiveVariant();
-      const vIdx = _getActiveVariantIndex();
+      const vIdx = _appGetActiveVariantIndex(state.activeProject);
       const placement = variant?.placements?.find((p) => p && p.id === id);
       if (!variant || !placement) return false;
       const prevSel = state.variantsView.selectedFurnitureId;
@@ -7902,19 +8132,10 @@ function initApp(rootEl, adapters = {}) {
     }
   }
 
-  function _getActiveVariantIndex() {
-    const list = state.activeProject.variantes || [];
-    if (list.length === 0) return 0;
-    const idx = Number.isInteger(state.activeProject.active_variant_index)
-      ? state.activeProject.active_variant_index
-      : 0;
-    return Math.max(0, Math.min(idx, list.length - 1));
-  }
-
   function _getActiveVariant() {
     const list = state.activeProject.variantes || [];
     if (list.length === 0) return null;
-    return list[_getActiveVariantIndex()] || null;
+    return list[_appGetActiveVariantIndex(state.activeProject)] || null;
   }
 
   function setAiOptions(patch = {}, opts = {}) {
@@ -7979,7 +8200,7 @@ function initApp(rootEl, adapters = {}) {
 
     const warnSuffix = res.warnings.length > 0 ? ` (${res.warnings.length} avertissement(s))` : '';
     _setFeedback('success', `${res.variants.length} variante(s) IA importée(s)${warnSuffix}.`);
-    _saveActiveProject(['nav', 'slots', 'feedback']);
+    _saveActiveProject(['nav', 'printHeader', 'slots', 'feedback']);
     return _appClone(res);
   }
 
@@ -8019,7 +8240,7 @@ function initApp(rootEl, adapters = {}) {
 
   function moveVariantFurniture(furnitureId, x, y, opts = {}) {
     const variant = _getActiveVariant();
-    const vIdx = _getActiveVariantIndex();
+    const vIdx = _appGetActiveVariantIndex(state.activeProject);
     if (!variant || !Array.isArray(variant.placements)) {
       return { ok: false, error: 'Aucune variante active.' };
     }
@@ -8063,7 +8284,7 @@ function initApp(rootEl, adapters = {}) {
   function rotateVariantFurniture(furnitureId = state.variantsView.selectedFurnitureId, opts = {}) {
     if (!furnitureId) return { ok: false, error: 'Aucun meuble sélectionné.' };
     const variant = _getActiveVariant();
-    const vIdx = _getActiveVariantIndex();
+    const vIdx = _appGetActiveVariantIndex(state.activeProject);
     if (!variant || !Array.isArray(variant.placements)) {
       return { ok: false, error: 'Aucune variante active.' };
     }
@@ -8113,7 +8334,7 @@ function initApp(rootEl, adapters = {}) {
 
   function updateVariantPlacement(furnitureId, patch = {}, opts = {}) {
     const variant = _getActiveVariant();
-    const vIdx = _getActiveVariantIndex();
+    const vIdx = _appGetActiveVariantIndex(state.activeProject);
     if (!variant || !Array.isArray(variant.placements)) {
       return { ok: false, error: 'Aucune variante active.' };
     }
@@ -8165,32 +8386,7 @@ function initApp(rootEl, adapters = {}) {
     return { ok: true, changed: true, placement: _appClone(placement) };
   }
 
-  function resetFurnitureToSnapshot(furnitureId = state.variantsView.selectedFurnitureId, variantIndex = _getActiveVariantIndex()) {
-    const variants = state.activeProject.variantes || [];
-    if (!furnitureId || variantIndex < 0 || variantIndex >= variants.length) {
-      return { ok: false, error: 'Meuble ou variante introuvable.' };
-    }
-    _ensureProjectSnapshots(state.activeProject);
-    const snap = _snapshotStore[state.activeProject.id]?.[variantIndex];
-    const snapPlacement = Array.isArray(snap) ? snap.find((p) => p && p.id === furnitureId) : null;
-    if (!snapPlacement) {
-      return { ok: false, error: "Aucun snapshot initial pour ce meuble." };
-    }
-    const variant = variants[variantIndex];
-    const idx = (variant.placements || []).findIndex((p) => p && p.id === furnitureId);
-    if (idx < 0) return { ok: false, error: `Meuble non placé : ${furnitureId}` };
-    if (JSON.stringify(variant.placements[idx]) === JSON.stringify(snapPlacement)) {
-      _setFeedback('info', 'Ce meuble est déjà à sa position d’import IA.');
-      _renderTargeted(['feedback']);
-      return { ok: true, changed: false };
-    }
-    _pushUndoSnapshot(state.activeProject.id, variantIndex, variant.placements);
-    variant.placements[idx] = _appClone(snapPlacement);
-    _commitVariantMutation();
-    return { ok: true, changed: true, placement: _appClone(variant.placements[idx]) };
-  }
-
-  function undoVariant(variantIndex = _getActiveVariantIndex()) {
+  function undoVariant(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variants = state.activeProject.variantes || [];
     const variant = variants[variantIndex];
     if (!variant) return { ok: false, error: 'Aucune variante active.' };
@@ -8209,7 +8405,7 @@ function initApp(rootEl, adapters = {}) {
     return { ok: true };
   }
 
-  function redoVariant(variantIndex = _getActiveVariantIndex()) {
+  function redoVariant(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variants = state.activeProject.variantes || [];
     const variant = variants[variantIndex];
     if (!variant) return { ok: false, error: 'Aucune variante active.' };
@@ -8228,7 +8424,7 @@ function initApp(rootEl, adapters = {}) {
     return { ok: true };
   }
 
-  function resetVariantToSnapshot(variantIndex = _getActiveVariantIndex()) {
+  function resetVariantToSnapshot(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variants = state.activeProject.variantes || [];
     if (variantIndex < 0 || variantIndex >= variants.length) {
       return { ok: false, error: 'Variante introuvable.' };
@@ -8261,19 +8457,19 @@ function initApp(rootEl, adapters = {}) {
     return { ok: true, changed: true };
   }
 
-  function getVariantValidation(variantIndex = _getActiveVariantIndex()) {
+  function getVariantValidation(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variants = state.activeProject.variantes || [];
     const variant = variants[variantIndex];
     if (!variant) return null;
     return validateVariant(state.activeProject.plan, variant);
   }
 
-  function getRenderedVariantSvg(variantIndex = _getActiveVariantIndex()) {
+  function getRenderedVariantSvg(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variants = state.activeProject.variantes || [];
     const idx = Math.max(0, Math.min(variantIndex, Math.max(0, variants.length - 1)));
     const variant = variants[idx];
     if (!variant) return _appRenderBaseSvg(state);
-    const activeIdx = _getActiveVariantIndex();
+    const activeIdx = _appGetActiveVariantIndex(state.activeProject);
     if (idx === activeIdx) {
       return _appRenderVariantSvg(state);
     }
@@ -8524,6 +8720,7 @@ function initApp(rootEl, adapters = {}) {
       const en = Boolean(patch.enabled);
       state.layers.gauge = en;
       state.variantsView.gauge.enabled = en;
+      store.savePreferences({ layers: state.layers });
     }
     if (patch.diameter !== undefined) {
       state.variantsView.gauge.diameter = Number(patch.diameter) === 90 ? 90 : 70;
@@ -8559,14 +8756,14 @@ function initApp(rootEl, adapters = {}) {
     return state.variantsView.refinementInstruction;
   }
 
-  function getCorrectionPrompt(variantIndex = _getActiveVariantIndex()) {
+  function getCorrectionPrompt(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variant = (state.activeProject.variantes || [])[variantIndex];
     if (!variant) return '';
     const report = validateVariant(state.activeProject.plan, variant);
     return buildCorrectionPrompt(state.activeProject.plan, variant, report);
   }
 
-  async function copyCorrectionPrompt(variantIndex = _getActiveVariantIndex()) {
+  async function copyCorrectionPrompt(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variant = (state.activeProject.variantes || [])[variantIndex];
     if (!variant) {
       const errMsg = 'Aucune variante active à corriger.';
@@ -8588,7 +8785,7 @@ function initApp(rootEl, adapters = {}) {
     }
   }
 
-  function getRefinementPrompt(variantIndex = _getActiveVariantIndex()) {
+  function getRefinementPrompt(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variant = (state.activeProject.variantes || [])[variantIndex];
     if (!variant) return '';
     const report = validateVariant(state.activeProject.plan, variant);
@@ -8600,7 +8797,7 @@ function initApp(rootEl, adapters = {}) {
     );
   }
 
-  async function copyRefinementPrompt(variantIndex = _getActiveVariantIndex()) {
+  async function copyRefinementPrompt(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variant = (state.activeProject.variantes || [])[variantIndex];
     if (!variant) {
       const errMsg = 'Aucune variante active à affiner.';
@@ -8622,7 +8819,7 @@ function initApp(rootEl, adapters = {}) {
     }
   }
 
-  function _buildCleanExportVariantSvg(variantIndex = _getActiveVariantIndex()) {
+  function _buildCleanExportVariantSvg(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variants = state.activeProject.variantes || [];
     const idx = Math.max(0, Math.min(variantIndex, Math.max(0, variants.length - 1)));
     const variant = variants[idx];
@@ -8642,7 +8839,7 @@ function initApp(rootEl, adapters = {}) {
     });
   }
 
-  function exportVariantSvg(variantIndex = _getActiveVariantIndex()) {
+  function exportVariantSvg(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variant = (state.activeProject.variantes || [])[variantIndex];
     const svgString = _buildCleanExportVariantSvg(variantIndex);
     const vSlug = _appSlugify(variant?.nom || `variante-${variantIndex + 1}`);
@@ -8653,7 +8850,7 @@ function initApp(rootEl, adapters = {}) {
     return svgString;
   }
 
-  async function exportVariantPng(variantIndex = _getActiveVariantIndex()) {
+  async function exportVariantPng(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variant = (state.activeProject.variantes || [])[variantIndex];
     const svgString = _buildCleanExportVariantSvg(variantIndex);
     const vSlug = _appSlugify(variant?.nom || `variante-${variantIndex + 1}`);
@@ -8786,8 +8983,6 @@ function initApp(rootEl, adapters = {}) {
       redoVariant();
     } else if (action === 'variant-reset-snapshot') {
       resetVariantToSnapshot();
-    } else if (action === 'variant-reset-furniture') {
-      resetFurnitureToSnapshot(id || state.variantsView.selectedFurnitureId);
     } else if (action === 'variant-rotate') {
       rotateVariantFurniture(id || state.variantsView.selectedFurnitureId, { force: false });
     } else if (action === 'variant-rotate-force') {
@@ -8940,7 +9135,7 @@ function initApp(rootEl, adapters = {}) {
 
   return {
     getState() {
-      const activeIdx = _getActiveVariantIndex();
+      const activeIdx = _appGetActiveVariantIndex(state.activeProject);
       const hist = _getVariantHistory(state.activeProject.id, activeIdx);
       const activeVar = (state.activeProject.variantes || [])[activeIdx] || null;
       return _appClone({
@@ -9017,7 +9212,6 @@ function initApp(rootEl, adapters = {}) {
     nudgeSelectedFurniture,
     rotateVariantFurniture,
     updateVariantPlacement,
-    resetFurnitureToSnapshot,
     resetVariantToSnapshot,
     undoVariant,
     redoVariant,

@@ -3,6 +3,7 @@ import {
   computeUsableArea,
   getFixedGeometry,
   getFurnitureBoxes,
+  intersectCircleRect,
 } from './geometry.js';
 import { FURNITURE_PRESETS } from './presets.js';
 import { createProjectStore } from './storage.js';
@@ -80,6 +81,14 @@ function _appEscapeHtml(value) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function _appEscapeAttr(value) {
+  return String(value ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\d ')
+    .replace(/\n/g, '\\a ');
 }
 
 function _appSlugify(text) {
@@ -182,7 +191,13 @@ function _appDefaultFixe(type, piece, existingFixes) {
   };
 }
 
-function _appNormalizeFixe(fix, piece, prevFix = null) {
+function _appGondsCategory(gonds) {
+  if (gonds === 'aucun') return 'none';
+  if (gonds === 'double') return 'double';
+  return 'single';
+}
+
+function _appNormalizeFixe(fix, piece, prevFix = null, patch = null) {
   const mur = _appWalls.includes(fix.mur) ? fix.mur : 'nord';
   const type = _appFixeTypes.some((t) => t.value === fix.type) ? fix.type : 'porte';
   const wallLen = _appWallLength(piece, mur);
@@ -205,28 +220,50 @@ function _appNormalizeFixe(fix, piece, prevFix = null) {
   };
 
   if (type === 'porte' || type === 'fenetre') {
-    const typeChanged = prevFix && prevFix.type !== type;
+    const typeChanged = Boolean(prevFix && prevFix.type !== type);
     if (typeChanged) {
       base.epaisseur = 0;
     }
     const gonds = _appGondsModes.some((g) => g.value === fix.gonds)
       ? fix.gonds
       : (type === 'fenetre' ? 'double' : 'debut');
-    const gondsChanged = prevFix && prevFix.gonds !== gonds;
-    let deb = _appClampInt(
-      fix.debattement_interieur,
-      0,
-      300,
-      gonds === 'aucun' ? 0 : gonds === 'double' ? Math.round(largeur / 2) : largeur
-    );
+    const prevWasOpening = Boolean(prevFix && (prevFix.type === 'porte' || prevFix.type === 'fenetre'));
+    const gondsCategoryChanged = prevWasOpening
+      && _appGondsCategory(prevFix.gonds) !== _appGondsCategory(gonds);
+    const hasExplicitDeb = patch
+      ? Object.prototype.hasOwnProperty.call(patch, 'debattement_interieur')
+      : false;
+    const defaultDeb = gonds === 'aucun'
+      ? 0
+      : gonds === 'double'
+        ? Math.round(largeur / 2)
+        : largeur;
+
+    let deb;
     if (gonds === 'aucun') {
       deb = 0;
-    } else if (gondsChanged || typeChanged || fix.debattement_interieur === undefined) {
-      deb = gonds === 'double' ? Math.round(largeur / 2) : largeur;
+    } else if (
+      (!hasExplicitDeb && (gondsCategoryChanged || (prevFix && !prevWasOpening)))
+      || fix.debattement_interieur === undefined
+      || fix.debattement_interieur === null
+    ) {
+      deb = defaultDeb;
+    } else {
+      deb = _appClampInt(fix.debattement_interieur, 0, 300, defaultDeb);
     }
-    const allege = type === 'porte'
-      ? 0
-      : _appClampInt(fix.allege, 0, 250, typeChanged ? 90 : 90);
+
+    const hasExplicitAllege = patch
+      ? Object.prototype.hasOwnProperty.call(patch, 'allege')
+      : false;
+    let allege = 0;
+    if (type === 'fenetre') {
+      if (prevFix && prevFix.type === 'porte' && !hasExplicitAllege && !(fix.allege > 0)) {
+        allege = 90;
+      } else {
+        allege = _appClampInt(fix.allege, 0, 250, 90);
+      }
+    }
+
     return {
       ...base,
       gonds,
@@ -694,19 +731,17 @@ function _appBuildFixesHtml(plan, state) {
 
 function _appBuildSemiFixesHtml(plan, state) {
   const items = plan.semi_fixes || [];
+  const datalistId = 'rs-semi-fixe-types';
+  const presetOpts = _appSemiFixeTypes
+    .map((t) => `<option value="${_appEscapeHtml(t.value)}">${_appEscapeHtml(t.label)}</option>`)
+    .join('');
+
   const cards = items.length === 0
     ? '<p class="rs-empty-hint">Aucun élément semi-fixe (prise fibre, électrique, eau, plafonnier).</p>'
     : items
       .map((sf) => {
         const isSel = _appIsSelected(state, 'semi_fixe', sf.id);
         const ancrage = sf.ancrage || (sf.mur ? 'mur' : 'coordonnees');
-        const typeOpts = _appSemiFixeTypes
-          .map((t) => `<option value="${t.value}"${sf.type === t.value ? ' selected' : ''}>${_appEscapeHtml(t.label)}</option>`)
-          .join('');
-        const hasKnownType = _appSemiFixeTypes.some((t) => t.value === sf.type);
-        const customTypeOpt = !hasKnownType && sf.type
-          ? `<option value="${_appEscapeHtml(sf.type)}" selected>${_appEscapeHtml(sf.type)}</option>`
-          : '';
 
         let posFields = '';
         if (ancrage === 'mur') {
@@ -758,7 +793,7 @@ function _appBuildSemiFixesHtml(plan, state) {
               </label>
               <label class="rs-field">
                 <span class="rs-field-label">Type</span>
-                <select class="rs-select" data-entity="semi_fixe" data-id="${_appEscapeHtml(sf.id)}" data-prop="type">${typeOpts}${customTypeOpt}</select>
+                <input class="rs-input rs-input-mono" type="text" list="${datalistId}" value="${_appEscapeHtml(sf.type || '')}" data-entity="semi_fixe" data-id="${_appEscapeHtml(sf.id)}" data-prop="type" placeholder="Ex. prise_fibre" />
               </label>
               <label class="rs-field">
                 <span class="rs-field-label">Ancrage</span>
@@ -795,6 +830,7 @@ function _appBuildSemiFixesHtml(plan, state) {
         <span>4. Éléments semi-fixes (${items.length})</span>
       </summary>
       <div class="rs-section-body">
+        <datalist id="${datalistId}">${presetOpts}</datalist>
         <div class="rs-section-actions">
           <button type="button" class="rs-btn rs-btn-sm" data-action="add-semi-fixe">+ Ajouter un semi-fixe</button>
         </div>
@@ -987,7 +1023,6 @@ function _appBuildFooterHtml(state) {
     </div>`;
 }
 
-const _appSnapshotStorageKey = 'roomspec:v1:snapshots';
 const _appMaxUndoSteps = 50;
 
 function _appStatusBadgeInfo(status) {
@@ -1117,13 +1152,6 @@ function _appBuildAiSlotHtml(state) {
     </div>`;
 }
 
-function _appCircleIntersectsRect(cx, cy, r, rect) {
-  const px = Math.max(rect.x, Math.min(cx, rect.x + rect.w));
-  const py = Math.max(rect.y, Math.min(cy, rect.y + rect.h));
-  const dist = Math.hypot(cx - px, cy - py);
-  return dist < r - 1e-6;
-}
-
 function _appDoesGaugeCollide(plan, variant, gauge) {
   if (!plan || !gauge) return false;
   const W = plan.piece.largeur;
@@ -1136,14 +1164,15 @@ function _appDoesGaugeCollide(plan, variant, gauge) {
   if (gx < r - 1e-6 || gy < r - 1e-6 || gx > W - r + 1e-6 || gy > H - r + 1e-6) {
     return true;
   }
+  const circle = { cx: gx, cy: gy, r };
   for (const z of plan.zones_interdites || []) {
-    if (_appCircleIntersectsRect(gx, gy, r, { x: z.x, y: z.y, w: z.largeur, h: z.profondeur })) {
+    if (intersectCircleRect(circle, { x: z.x, y: z.y, w: z.largeur, h: z.profondeur })) {
       return true;
     }
   }
   for (const fix of plan.fixes || []) {
     const geom = getFixedGeometry(plan.piece, fix);
-    if (geom.bodyRect && _appCircleIntersectsRect(gx, gy, r, geom.bodyRect)) {
+    if (geom.bodyRect && intersectCircleRect(circle, geom.bodyRect)) {
       return true;
     }
   }
@@ -1152,7 +1181,7 @@ function _appDoesGaugeCollide(plan, variant, gauge) {
     const meuble = byId.get(p.id);
     if (!meuble || meuble.au_sol) continue;
     const solid = getFurnitureBoxes(meuble, p).solid;
-    if (_appCircleIntersectsRect(gx, gy, r, solid)) {
+    if (intersectCircleRect(circle, solid)) {
       return true;
     }
   }
@@ -1259,7 +1288,7 @@ function _appBuildVariantToolbarHtml(state, hist) {
       { key: 'frontMargins', label: 'Marges avant' },
       { key: 'semiFixed', label: 'Semi-fixes' },
       { key: 'conflicts', label: 'Conflits' },
-      { key: 'gauge', label: 'Jauge 70/90 cm' },
+      { key: 'gauge', label: 'Jauge de passage (70/90 cm)' },
     ];
   const checkboxes = defs
     .map((d) => `<label class="rs-check-label"><input type="checkbox" data-layer-toggle="${d.key}"${layers[d.key] ? ' checked' : ''} /><span>${_appEscapeHtml(d.label)}</span></label>`)
@@ -1497,7 +1526,6 @@ function _appBuildVariantInspectorHtml(state) {
         <strong>${_appEscapeHtml(meuble.nom || meuble.id)}</strong>
         <div class="rs-item-id-tag">${meuble.largeur}×${meuble.profondeur} cm · h=${meuble.hauteur ?? 75} cm${meuble.au_sol ? ' · au sol' : ''}</div>
       </div>
-      <button type="button" class="rs-btn rs-btn-sm" data-action="variant-reset-furniture" data-id="${_appEscapeHtml(selId)}">Réinit. meuble</button>
     </div>
     <div class="rs-grid-2">
       <label class="rs-field">
@@ -1714,31 +1742,12 @@ export function initApp(rootEl, adapters = {}) {
   let catalog = store.loadAll();
   const initialProject = catalog.projects.find((p) => p.id === catalog.active_project_id) || catalog.projects[0];
 
-  function _loadSnapshotsStore() {
-    try {
-      if (resolved.storage && typeof resolved.storage.getItem === 'function') {
-        const raw = resolved.storage.getItem(_appSnapshotStorageKey);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            return parsed;
-          }
-        }
-      }
-    } catch {
-      // Ignore malformed snapshot store
-    }
-    return {};
-  }
-
-  const _snapshotStore = _loadSnapshotsStore();
+  const _snapshotStore = _appClone(catalog.snapshots || {});
   const _historyByVariant = new Map();
 
   function _persistSnapshotsStore() {
     try {
-      if (resolved.storage && typeof resolved.storage.setItem === 'function') {
-        resolved.storage.setItem(_appSnapshotStorageKey, JSON.stringify(_snapshotStore));
-      }
+      store.saveSnapshots(_snapshotStore);
     } catch {
       // Ignore storage write errors for auxiliary snapshot store
     }
@@ -1793,19 +1802,22 @@ export function initApp(rootEl, adapters = {}) {
 
   _ensureProjectSnapshots(initialProject);
 
+  const initialLayers = {
+    grid: true,
+    dimensions: true,
+    clearances: true,
+    frontMargins: true,
+    semiFixed: true,
+    conflicts: true,
+    gauge: false,
+    ...(catalog.preferences?.layers || {}),
+  };
+
   const state = {
     catalog,
     activeProject: initialProject,
     activeView: 'base',
-    layers: {
-      grid: true,
-      dimensions: true,
-      clearances: true,
-      frontMargins: true,
-      semiFixed: true,
-      conflicts: true,
-      gauge: false,
-    },
+    layers: initialLayers,
     selected: null,
     projectDialog: null,
     feedback: null,
@@ -1822,7 +1834,7 @@ export function initApp(rootEl, adapters = {}) {
       highlightedIssueIndex: null,
       snap: { enabled: true, gridStep: 5 },
       gauge: {
-        enabled: false,
+        enabled: Boolean(initialLayers.gauge),
         x: Math.round(initialProject.plan.piece.largeur / 2),
         y: Math.round(initialProject.plan.piece.profondeur / 2),
         diameter: 70,
@@ -1997,11 +2009,17 @@ export function initApp(rootEl, adapters = {}) {
 
   function _saveActiveProject(targets = ['svg', 'footer', 'metrics', 'nav', 'printHeader', 'slots']) {
     const saved = store.saveProject(state.activeProject);
-    const nextCatalog = store.loadAll();
-    _syncActiveFromCatalog(nextCatalog);
     state.activeProject = saved;
     const idx = state.catalog.projects.findIndex((p) => p.id === saved.id);
-    if (idx >= 0) state.catalog.projects[idx] = saved;
+    if (idx >= 0) {
+      state.catalog.projects[idx] = saved;
+    } else {
+      state.catalog.projects.push(saved);
+    }
+    if (!state.catalog.projects.some((p) => p.id === state.catalog.active_project_id)) {
+      state.catalog.active_project_id = saved.id;
+    }
+    _ensureProjectSnapshots(saved);
     _renderTargeted(targets);
     return _appClone(saved);
   }
@@ -2011,7 +2029,7 @@ export function initApp(rootEl, adapters = {}) {
       return state.activeView;
     }
     state.activeView = view;
-    _renderTargeted(['nav', 'views', 'slots']);
+    _renderTargeted(['nav', 'views', 'printHeader', 'slots']);
     return state.activeView;
   }
 
@@ -2290,7 +2308,7 @@ export function initApp(rootEl, adapters = {}) {
       nextId = res.id;
     }
 
-    const updated = _appNormalizeFixe({ ...current, ...patch, id: nextId }, plan.piece, current);
+    const updated = _appNormalizeFixe({ ...current, ...patch, id: nextId }, plan.piece, current, patch);
     plan.fixes[idx] = updated;
     if (state.selected && state.selected.kind === 'fixe' && state.selected.id === id) {
       state.selected = { kind: 'fixe', id: updated.id };
@@ -2492,6 +2510,7 @@ export function initApp(rootEl, adapters = {}) {
     }
 
     let nextId = current.id;
+    let renamedSnapshots = false;
     if (patch.id !== undefined && patch.id !== current.id) {
       const res = _renameInCollection(plan.meubles, current.id, patch.id);
       if (!res.ok) {
@@ -2502,8 +2521,33 @@ export function initApp(rootEl, adapters = {}) {
       nextId = res.id;
       for (const variant of state.activeProject.variantes || []) {
         for (const p of variant.placements || []) {
-          if (p.id === current.id) p.id = nextId;
+          if (p && p.id === current.id) p.id = nextId;
         }
+      }
+      const projSnaps = _snapshotStore[state.activeProject.id];
+      if (Array.isArray(projSnaps)) {
+        for (const snapArr of projSnaps) {
+          for (const p of snapArr || []) {
+            if (p && p.id === current.id) {
+              p.id = nextId;
+              renamedSnapshots = true;
+            }
+          }
+        }
+      }
+      const histPrefix = `${state.activeProject.id}:`;
+      for (const [key, hist] of _historyByVariant.entries()) {
+        if (!key.startsWith(histPrefix)) continue;
+        for (const stack of [hist.undo, hist.redo]) {
+          for (const placementsList of stack) {
+            for (const p of placementsList || []) {
+              if (p && p.id === current.id) p.id = nextId;
+            }
+          }
+        }
+      }
+      if (state.variantsView.selectedFurnitureId === current.id) {
+        state.variantsView.selectedFurnitureId = nextId;
       }
     }
 
@@ -2513,8 +2557,11 @@ export function initApp(rootEl, adapters = {}) {
     const targets = opts.preserveSidebar
       ? ['nav', 'slots']
       : ['sidebar', 'nav', 'slots'];
-    _saveActiveProject(targets);
-    return { ok: true, item: _appClone(updated) };
+    const saved = _saveActiveProject(targets);
+    if (renamedSnapshots) {
+      _persistSnapshotsStore();
+    }
+    return { ok: true, item: _appClone(updated), project: saved };
   }
 
   function duplicateFurniture(id) {
@@ -2544,7 +2591,9 @@ export function initApp(rootEl, adapters = {}) {
 
   function _updateCardLiveLabel(entity, id) {
     if (!_hasRichDom(rootEl)) return;
-    const card = rootEl.querySelector(`[data-card-kind="${entity}"][data-card-id="${id}"]`);
+    const card = rootEl.querySelector(
+      `[data-card-kind="${_appEscapeAttr(entity)}"][data-card-id="${_appEscapeAttr(id)}"]`
+    );
     if (!card) return;
     const titleEl = card.querySelector('[data-card-title]');
     if (!titleEl) return;
@@ -2597,6 +2646,10 @@ export function initApp(rootEl, adapters = {}) {
       return;
     }
 
+    if (entity === 'semi_fixe' && prop === 'type' && !commit && String(el.value).trim() === '') {
+      return;
+    }
+
     const isBool = el.type === 'checkbox';
     const isNum = el.type === 'number';
     let value = isBool ? Boolean(el.checked) : el.value;
@@ -2627,9 +2680,11 @@ export function initApp(rootEl, adapters = {}) {
 
   function _syncSidebarCardInputs(entity, id, patch) {
     if (!_hasRichDom(rootEl)) return;
+    const escEntity = _appEscapeAttr(entity);
+    const escId = _appEscapeAttr(id);
     for (const [prop, val] of Object.entries(patch)) {
       const inp = rootEl.querySelector(
-        `[data-entity="${entity}"][data-id="${id}"][data-prop="${prop}"]`
+        `[data-entity="${escEntity}"][data-id="${escId}"][data-prop="${_appEscapeAttr(prop)}"]`
       );
       if (inp && String(inp.value) !== String(val)) {
         inp.value = String(val);
@@ -2639,7 +2694,9 @@ export function initApp(rootEl, adapters = {}) {
 
   function _revealSelectedCard(sel) {
     if (!_hasRichDom(rootEl) || !sel) return;
-    const card = rootEl.querySelector(`[data-card-kind="${sel.kind}"][data-card-id="${sel.id}"]`);
+    const card = rootEl.querySelector(
+      `[data-card-kind="${_appEscapeAttr(sel.kind)}"][data-card-id="${_appEscapeAttr(sel.id)}"]`
+    );
     if (!card) return;
     const section = card.closest?.('details.rs-section');
     if (section) section.open = true;
@@ -2654,6 +2711,7 @@ export function initApp(rootEl, adapters = {}) {
     if (layerKey === 'gauge') {
       state.variantsView.gauge.enabled = Boolean(enabled);
     }
+    store.savePreferences({ layers: state.layers });
     _renderTargeted(['toolbar', 'svg', 'variantToolbar', 'variantStage']);
     return _appClone(state.layers);
   }
@@ -2676,7 +2734,7 @@ export function initApp(rootEl, adapters = {}) {
 
     if (kind === 'meuble') {
       const variant = _getActiveVariant();
-      const vIdx = _getActiveVariantIndex();
+      const vIdx = _appGetActiveVariantIndex(state.activeProject);
       const placement = variant?.placements?.find((p) => p && p.id === id);
       if (!variant || !placement) return false;
       const prevSel = state.variantsView.selectedFurnitureId;
@@ -2966,19 +3024,10 @@ export function initApp(rootEl, adapters = {}) {
     }
   }
 
-  function _getActiveVariantIndex() {
-    const list = state.activeProject.variantes || [];
-    if (list.length === 0) return 0;
-    const idx = Number.isInteger(state.activeProject.active_variant_index)
-      ? state.activeProject.active_variant_index
-      : 0;
-    return Math.max(0, Math.min(idx, list.length - 1));
-  }
-
   function _getActiveVariant() {
     const list = state.activeProject.variantes || [];
     if (list.length === 0) return null;
-    return list[_getActiveVariantIndex()] || null;
+    return list[_appGetActiveVariantIndex(state.activeProject)] || null;
   }
 
   function setAiOptions(patch = {}, opts = {}) {
@@ -3043,7 +3092,7 @@ export function initApp(rootEl, adapters = {}) {
 
     const warnSuffix = res.warnings.length > 0 ? ` (${res.warnings.length} avertissement(s))` : '';
     _setFeedback('success', `${res.variants.length} variante(s) IA importée(s)${warnSuffix}.`);
-    _saveActiveProject(['nav', 'slots', 'feedback']);
+    _saveActiveProject(['nav', 'printHeader', 'slots', 'feedback']);
     return _appClone(res);
   }
 
@@ -3083,7 +3132,7 @@ export function initApp(rootEl, adapters = {}) {
 
   function moveVariantFurniture(furnitureId, x, y, opts = {}) {
     const variant = _getActiveVariant();
-    const vIdx = _getActiveVariantIndex();
+    const vIdx = _appGetActiveVariantIndex(state.activeProject);
     if (!variant || !Array.isArray(variant.placements)) {
       return { ok: false, error: 'Aucune variante active.' };
     }
@@ -3127,7 +3176,7 @@ export function initApp(rootEl, adapters = {}) {
   function rotateVariantFurniture(furnitureId = state.variantsView.selectedFurnitureId, opts = {}) {
     if (!furnitureId) return { ok: false, error: 'Aucun meuble sélectionné.' };
     const variant = _getActiveVariant();
-    const vIdx = _getActiveVariantIndex();
+    const vIdx = _appGetActiveVariantIndex(state.activeProject);
     if (!variant || !Array.isArray(variant.placements)) {
       return { ok: false, error: 'Aucune variante active.' };
     }
@@ -3177,7 +3226,7 @@ export function initApp(rootEl, adapters = {}) {
 
   function updateVariantPlacement(furnitureId, patch = {}, opts = {}) {
     const variant = _getActiveVariant();
-    const vIdx = _getActiveVariantIndex();
+    const vIdx = _appGetActiveVariantIndex(state.activeProject);
     if (!variant || !Array.isArray(variant.placements)) {
       return { ok: false, error: 'Aucune variante active.' };
     }
@@ -3229,32 +3278,7 @@ export function initApp(rootEl, adapters = {}) {
     return { ok: true, changed: true, placement: _appClone(placement) };
   }
 
-  function resetFurnitureToSnapshot(furnitureId = state.variantsView.selectedFurnitureId, variantIndex = _getActiveVariantIndex()) {
-    const variants = state.activeProject.variantes || [];
-    if (!furnitureId || variantIndex < 0 || variantIndex >= variants.length) {
-      return { ok: false, error: 'Meuble ou variante introuvable.' };
-    }
-    _ensureProjectSnapshots(state.activeProject);
-    const snap = _snapshotStore[state.activeProject.id]?.[variantIndex];
-    const snapPlacement = Array.isArray(snap) ? snap.find((p) => p && p.id === furnitureId) : null;
-    if (!snapPlacement) {
-      return { ok: false, error: "Aucun snapshot initial pour ce meuble." };
-    }
-    const variant = variants[variantIndex];
-    const idx = (variant.placements || []).findIndex((p) => p && p.id === furnitureId);
-    if (idx < 0) return { ok: false, error: `Meuble non placé : ${furnitureId}` };
-    if (JSON.stringify(variant.placements[idx]) === JSON.stringify(snapPlacement)) {
-      _setFeedback('info', 'Ce meuble est déjà à sa position d’import IA.');
-      _renderTargeted(['feedback']);
-      return { ok: true, changed: false };
-    }
-    _pushUndoSnapshot(state.activeProject.id, variantIndex, variant.placements);
-    variant.placements[idx] = _appClone(snapPlacement);
-    _commitVariantMutation();
-    return { ok: true, changed: true, placement: _appClone(variant.placements[idx]) };
-  }
-
-  function undoVariant(variantIndex = _getActiveVariantIndex()) {
+  function undoVariant(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variants = state.activeProject.variantes || [];
     const variant = variants[variantIndex];
     if (!variant) return { ok: false, error: 'Aucune variante active.' };
@@ -3273,7 +3297,7 @@ export function initApp(rootEl, adapters = {}) {
     return { ok: true };
   }
 
-  function redoVariant(variantIndex = _getActiveVariantIndex()) {
+  function redoVariant(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variants = state.activeProject.variantes || [];
     const variant = variants[variantIndex];
     if (!variant) return { ok: false, error: 'Aucune variante active.' };
@@ -3292,7 +3316,7 @@ export function initApp(rootEl, adapters = {}) {
     return { ok: true };
   }
 
-  function resetVariantToSnapshot(variantIndex = _getActiveVariantIndex()) {
+  function resetVariantToSnapshot(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variants = state.activeProject.variantes || [];
     if (variantIndex < 0 || variantIndex >= variants.length) {
       return { ok: false, error: 'Variante introuvable.' };
@@ -3325,19 +3349,19 @@ export function initApp(rootEl, adapters = {}) {
     return { ok: true, changed: true };
   }
 
-  function getVariantValidation(variantIndex = _getActiveVariantIndex()) {
+  function getVariantValidation(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variants = state.activeProject.variantes || [];
     const variant = variants[variantIndex];
     if (!variant) return null;
     return validateVariant(state.activeProject.plan, variant);
   }
 
-  function getRenderedVariantSvg(variantIndex = _getActiveVariantIndex()) {
+  function getRenderedVariantSvg(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variants = state.activeProject.variantes || [];
     const idx = Math.max(0, Math.min(variantIndex, Math.max(0, variants.length - 1)));
     const variant = variants[idx];
     if (!variant) return _appRenderBaseSvg(state);
-    const activeIdx = _getActiveVariantIndex();
+    const activeIdx = _appGetActiveVariantIndex(state.activeProject);
     if (idx === activeIdx) {
       return _appRenderVariantSvg(state);
     }
@@ -3588,6 +3612,7 @@ export function initApp(rootEl, adapters = {}) {
       const en = Boolean(patch.enabled);
       state.layers.gauge = en;
       state.variantsView.gauge.enabled = en;
+      store.savePreferences({ layers: state.layers });
     }
     if (patch.diameter !== undefined) {
       state.variantsView.gauge.diameter = Number(patch.diameter) === 90 ? 90 : 70;
@@ -3623,14 +3648,14 @@ export function initApp(rootEl, adapters = {}) {
     return state.variantsView.refinementInstruction;
   }
 
-  function getCorrectionPrompt(variantIndex = _getActiveVariantIndex()) {
+  function getCorrectionPrompt(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variant = (state.activeProject.variantes || [])[variantIndex];
     if (!variant) return '';
     const report = validateVariant(state.activeProject.plan, variant);
     return buildCorrectionPrompt(state.activeProject.plan, variant, report);
   }
 
-  async function copyCorrectionPrompt(variantIndex = _getActiveVariantIndex()) {
+  async function copyCorrectionPrompt(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variant = (state.activeProject.variantes || [])[variantIndex];
     if (!variant) {
       const errMsg = 'Aucune variante active à corriger.';
@@ -3652,7 +3677,7 @@ export function initApp(rootEl, adapters = {}) {
     }
   }
 
-  function getRefinementPrompt(variantIndex = _getActiveVariantIndex()) {
+  function getRefinementPrompt(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variant = (state.activeProject.variantes || [])[variantIndex];
     if (!variant) return '';
     const report = validateVariant(state.activeProject.plan, variant);
@@ -3664,7 +3689,7 @@ export function initApp(rootEl, adapters = {}) {
     );
   }
 
-  async function copyRefinementPrompt(variantIndex = _getActiveVariantIndex()) {
+  async function copyRefinementPrompt(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variant = (state.activeProject.variantes || [])[variantIndex];
     if (!variant) {
       const errMsg = 'Aucune variante active à affiner.';
@@ -3686,7 +3711,7 @@ export function initApp(rootEl, adapters = {}) {
     }
   }
 
-  function _buildCleanExportVariantSvg(variantIndex = _getActiveVariantIndex()) {
+  function _buildCleanExportVariantSvg(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variants = state.activeProject.variantes || [];
     const idx = Math.max(0, Math.min(variantIndex, Math.max(0, variants.length - 1)));
     const variant = variants[idx];
@@ -3706,7 +3731,7 @@ export function initApp(rootEl, adapters = {}) {
     });
   }
 
-  function exportVariantSvg(variantIndex = _getActiveVariantIndex()) {
+  function exportVariantSvg(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variant = (state.activeProject.variantes || [])[variantIndex];
     const svgString = _buildCleanExportVariantSvg(variantIndex);
     const vSlug = _appSlugify(variant?.nom || `variante-${variantIndex + 1}`);
@@ -3717,7 +3742,7 @@ export function initApp(rootEl, adapters = {}) {
     return svgString;
   }
 
-  async function exportVariantPng(variantIndex = _getActiveVariantIndex()) {
+  async function exportVariantPng(variantIndex = _appGetActiveVariantIndex(state.activeProject)) {
     const variant = (state.activeProject.variantes || [])[variantIndex];
     const svgString = _buildCleanExportVariantSvg(variantIndex);
     const vSlug = _appSlugify(variant?.nom || `variante-${variantIndex + 1}`);
@@ -3850,8 +3875,6 @@ export function initApp(rootEl, adapters = {}) {
       redoVariant();
     } else if (action === 'variant-reset-snapshot') {
       resetVariantToSnapshot();
-    } else if (action === 'variant-reset-furniture') {
-      resetFurnitureToSnapshot(id || state.variantsView.selectedFurnitureId);
     } else if (action === 'variant-rotate') {
       rotateVariantFurniture(id || state.variantsView.selectedFurnitureId, { force: false });
     } else if (action === 'variant-rotate-force') {
@@ -4004,7 +4027,7 @@ export function initApp(rootEl, adapters = {}) {
 
   return {
     getState() {
-      const activeIdx = _getActiveVariantIndex();
+      const activeIdx = _appGetActiveVariantIndex(state.activeProject);
       const hist = _getVariantHistory(state.activeProject.id, activeIdx);
       const activeVar = (state.activeProject.variantes || [])[activeIdx] || null;
       return _appClone({
@@ -4081,7 +4104,6 @@ export function initApp(rootEl, adapters = {}) {
     nudgeSelectedFurniture,
     rotateVariantFurniture,
     updateVariantPlacement,
-    resetFurnitureToSnapshot,
     resetVariantToSnapshot,
     undoVariant,
     redoVariant,

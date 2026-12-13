@@ -8,19 +8,37 @@ function _parStripBomAndTrim(text) {
 }
 
 function _parExtractFromFences(text) {
-  const closedRegex = /```([a-zA-Z0-9_-]*)[ \t]*(?:\r?\n)?([\s\S]*?)```/g;
-  const jsonBlocks = [];
-  const otherBlocks = [];
-  let match;
+  const closedJsonBlocks = [];
+  const closedJsonLikeOther = [];
+  let unclosedBlock = null;
+  let pos = 0;
 
-  while ((match = closedRegex.exec(text)) !== null) {
-    const lang = (match[1] || '').toLowerCase();
-    const content = _parStripBomAndTrim(match[2] || '');
-    if (lang === 'json' || lang === 'jsonc') {
-      jsonBlocks.push(content);
-    } else {
-      otherBlocks.push(content);
+  while (pos < text.length) {
+    const openIdx = text.indexOf('```', pos);
+    if (openIdx === -1) break;
+
+    const afterTicks = text.slice(openIdx + 3);
+    const headerMatch = /^([a-zA-Z0-9_-]*)[ \t]*(?:\r?\n)?/.exec(afterTicks);
+    const lang = (headerMatch?.[1] || '').toLowerCase();
+    const bodyStart = openIdx + 3 + (headerMatch ? headerMatch[0].length : 0);
+    const closeIdx = text.indexOf('```', bodyStart);
+
+    if (closeIdx === -1) {
+      unclosedBlock = {
+        lang,
+        content: _parStripBomAndTrim(text.slice(bodyStart)),
+      };
+      break;
     }
+
+    const content = _parStripBomAndTrim(text.slice(bodyStart, closeIdx));
+    if (lang === 'json' || lang === 'jsonc') {
+      closedJsonBlocks.push(content);
+    } else if (content.startsWith('{') || content.startsWith('[')) {
+      closedJsonLikeOther.push(content);
+    }
+
+    pos = closeIdx + 3;
   }
 
   const pickBest = (blocks) => {
@@ -29,40 +47,33 @@ function _parExtractFromFences(text) {
     return jsonLike !== undefined ? jsonLike : blocks[0];
   };
 
-  if (jsonBlocks.length > 0) {
-    return { candidate: pickBest(jsonBlocks), fromFence: true, unclosedFence: false };
+  if (closedJsonBlocks.length > 0) {
+    const best = pickBest(closedJsonBlocks);
+    if (best !== '' || !unclosedBlock) {
+      return { candidate: best, fromFence: true, unclosedFence: false };
+    }
   }
 
-  const otherJsonLike = otherBlocks.find((b) => b.startsWith('{') || b.startsWith('['));
-  if (otherJsonLike !== undefined) {
-    return { candidate: otherJsonLike, fromFence: true, unclosedFence: false };
-  }
-  if (otherBlocks.length > 0) {
-    return { candidate: otherBlocks[0], fromFence: true, unclosedFence: false };
+  if (closedJsonLikeOther.length > 0) {
+    return { candidate: closedJsonLikeOther[0], fromFence: true, unclosedFence: false };
   }
 
-  const unclosedMatch = /```(?:json|jsonc|[a-zA-Z0-9_-]*)?[ \t]*(?:\r?\n)?([\s\S]+)$/i.exec(text);
-  if (unclosedMatch) {
-    return {
-      candidate: _parStripBomAndTrim(unclosedMatch[1] || ''),
-      fromFence: true,
-      unclosedFence: true
-    };
+  if (unclosedBlock) {
+    return { candidate: unclosedBlock.content, fromFence: true, unclosedFence: true };
   }
 
   return null;
 }
 
-function _parScanBalancedFrom(text, startIdx) {
-  const stack = [];
+function _parWalkJsonText(text, startIdx, onCodeChar, onStringChar = null) {
   let inString = false;
   let escaped = false;
-  let mismatch = null;
 
   for (let i = startIdx; i < text.length; i++) {
     const ch = text[i];
 
     if (inString) {
+      if (onStringChar) onStringChar(ch, i);
       if (escaped) {
         escaped = false;
       } else if (ch === '\\') {
@@ -75,9 +86,24 @@ function _parScanBalancedFrom(text, startIdx) {
 
     if (ch === '"') {
       inString = true;
+      if (onStringChar) onStringChar(ch, i);
       continue;
     }
 
+    if (onCodeChar(ch, i) === false) {
+      return { stopped: true, index: i, inString };
+    }
+  }
+
+  return { stopped: false, index: text.length, inString };
+}
+
+function _parScanBalancedFrom(text, startIdx) {
+  const stack = [];
+  let mismatch = null;
+  let balancedEnd = -1;
+
+  const res = _parWalkJsonText(text, startIdx, (ch, i) => {
     if (ch === '{') {
       stack.push('}');
     } else if (ch === '[') {
@@ -85,20 +111,28 @@ function _parScanBalancedFrom(text, startIdx) {
     } else if (ch === '}' || ch === ']') {
       if (stack.length === 0) {
         mismatch = { expected: null, actual: ch, index: i };
-        return { balanced: false, endIdx: i, stack, inString, mismatch };
+        return false;
       }
       const expected = stack.pop();
       if (expected !== ch) {
         mismatch = { expected, actual: ch, index: i };
-        return { balanced: false, endIdx: i, stack, inString, mismatch };
+        return false;
       }
       if (stack.length === 0) {
-        return { balanced: true, endIdx: i, stack, inString, mismatch: null };
+        balancedEnd = i;
+        return false;
       }
     }
-  }
+    return true;
+  });
 
-  return { balanced: false, endIdx: text.length - 1, stack, inString, mismatch };
+  if (mismatch) {
+    return { balanced: false, endIdx: mismatch.index, stack, inString: res.inString, mismatch };
+  }
+  if (balancedEnd !== -1) {
+    return { balanced: true, endIdx: balancedEnd, stack, inString: false, mismatch: null };
+  }
+  return { balanced: false, endIdx: text.length - 1, stack, inString: res.inString, mismatch: null };
 }
 
 function _parLooksLikeJsonArrayStart(text, idx) {
@@ -107,47 +141,32 @@ function _parLooksLikeJsonArrayStart(text, idx) {
 }
 
 function _parStripTrailingCommas(text) {
-  let out = '';
-  let inString = false;
-  let escaped = false;
+  const out = [];
   let hadTrailingComma = false;
 
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-
-    if (inString) {
-      out += ch;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
+  _parWalkJsonText(
+    text,
+    0,
+    (ch, i) => {
+      if (ch === ',') {
+        let j = i + 1;
+        while (j < text.length && /\s/.test(text[j])) {
+          j++;
+        }
+        if (j < text.length && (text[j] === '}' || text[j] === ']')) {
+          hadTrailingComma = true;
+          return true;
+        }
       }
-      continue;
+      out.push(ch);
+      return true;
+    },
+    (ch) => {
+      out.push(ch);
     }
+  );
 
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      continue;
-    }
-
-    if (ch === ',') {
-      let j = i + 1;
-      while (j < text.length && /\s/.test(text[j])) {
-        j++;
-      }
-      if (j < text.length && (text[j] === '}' || text[j] === ']')) {
-        hadTrailingComma = true;
-        continue;
-      }
-    }
-
-    out += ch;
-  }
-
-  return { cleanedText: out, hadTrailingComma };
+  return { cleanedText: out.join(''), hadTrailingComma };
 }
 
 function _parTryQuickParse(text) {
@@ -167,34 +186,19 @@ function _parTryQuickParse(text) {
 }
 
 function _parDetectSyntaxHint(text) {
-  let inString = false;
-  let escaped = false;
-
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      continue;
-    }
+  let hint = null;
+  _parWalkJsonText(text, 0, (ch, i) => {
     if (ch === "'") {
-      return 'JSON malformé : guillemets simples détectés. Le format JSON exige des guillemets doubles (").';
+      hint = 'JSON malformé : guillemets simples détectés. Le format JSON exige des guillemets doubles (").';
+      return false;
     }
     if (ch === '/' && (text[i + 1] === '/' || text[i + 1] === '*')) {
-      return 'JSON malformé : les commentaires (// ou /* */) ne sont pas autorisés en JSON.';
+      hint = 'JSON malformé : les commentaires (// ou /* */) ne sont pas autorisés en JSON.';
+      return false;
     }
-  }
-
-  return null;
+    return true;
+  });
+  return hint;
 }
 
 function _parExtractJsonCandidate(cleaned) {
