@@ -1,7 +1,19 @@
-import { computeUsableArea } from './geometry.js';
+import {
+  CANONICAL_FACE_AVANT,
+  computeUsableArea,
+  getFixedGeometry,
+  getFurnitureBoxes,
+} from './geometry.js';
 import { FURNITURE_PRESETS } from './presets.js';
 import { createProjectStore } from './storage.js';
-import { renderPlanSvg, svgToPngBlob } from './svg.js';
+import { renderComparisonSvg, renderPlanSvg, svgToPngBlob } from './svg.js';
+import { validateVariant } from './validator.js';
+import { parseAiResponse } from './parser.js';
+import {
+  buildCorrectionPrompt,
+  buildInitialPrompt,
+  buildRefinementPrompt,
+} from './prompt.js';
 
 function _appClientToSvgPoint(svgEl, clientX, clientY) {
   if (!svgEl || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
@@ -975,33 +987,680 @@ function _appBuildFooterHtml(state) {
     </div>`;
 }
 
+const _appSnapshotStorageKey = 'roomspec:v1:snapshots';
+const _appMaxUndoSteps = 50;
+
+function _appStatusBadgeInfo(status) {
+  if (status === 'valide') return { label: 'Valide', cls: 'is-valid' };
+  if (status === 'avertissements') return { label: 'Avertissements', cls: 'is-warning' };
+  if (status === 'invalide') return { label: 'Invalide', cls: 'is-invalid' };
+  return { label: 'Non évaluée', cls: 'is-neutral' };
+}
+
+function _appBuildAiImportStatusHtml(state) {
+  const res = state.aiExport?.lastImportResult;
+  if (!res) {
+    return '<p class="rs-empty-hint">Collez la réponse JSON renvoyée par votre IA puis cliquez sur « Importer les variantes ».</p>';
+  }
+
+  const blocks = [];
+  if (Array.isArray(res.errors) && res.errors.length > 0) {
+    const items = res.errors.map((e) => `<li>${_appEscapeHtml(e)}</li>`).join('');
+    blocks.push(`
+      <div class="rs-alert is-error" role="alert">
+        <strong>Erreurs d'import (${res.errors.length})</strong>
+        <ul class="rs-alert-list">${items}</ul>
+      </div>`);
+  }
+
+  if (Array.isArray(res.warnings) && res.warnings.length > 0) {
+    const items = res.warnings.map((w) => `<li>${_appEscapeHtml(w)}</li>`).join('');
+    blocks.push(`
+      <div class="rs-alert is-warning">
+        <strong>Avertissements (${res.warnings.length})</strong>
+        <ul class="rs-alert-list">${items}</ul>
+      </div>`);
+  }
+
+  if (res.ok) {
+    const plan = state.activeProject.plan;
+    const loadedItems = (state.activeProject.variantes || []).map((v, idx) => {
+      const report = validateVariant(plan, v);
+      const badge = _appStatusBadgeInfo(report.status);
+      return `
+        <li class="rs-import-variant-item">
+          <span><strong>${_appEscapeHtml(v.nom || `Variante ${idx + 1}`)}</strong> (${(v.placements || []).length} meuble(s))</span>
+          <span class="rs-status-pill ${badge.cls}">${_appEscapeHtml(badge.label)} · ${report.score}/100</span>
+        </li>`;
+    }).join('');
+    blocks.push(`
+      <div class="rs-alert is-success">
+        <strong>${res.variants.length} variante(s) importée(s) et enregistrée(s)</strong>
+        <ul class="rs-import-variant-list">${loadedItems}</ul>
+        <div class="rs-section-actions" style="margin-top:8px">
+          <button type="button" class="rs-btn rs-btn-primary rs-btn-sm" data-action="switch-view" data-view-target="variants">Ouvrir Variantes &amp; Validation →</button>
+        </div>
+      </div>`);
+  }
+
+  return blocks.join('');
+}
+
 function _appBuildAiSlotHtml(state) {
   const plan = state.activeProject.plan;
+  const ai = state.aiExport || { nbVariantes: 3, userInstruction: '', rawResponse: '' };
+  const promptText = buildInitialPrompt(plan, {
+    nbVariantes: ai.nbVariantes,
+    userInstruction: ai.userInstruction,
+  });
+  const noFurnitureWarn = plan.meubles.length === 0
+    ? '<div class="rs-alert is-warning">Votre catalogue de meubles est vide. Ajoutez des meubles dans « Plan de base » avant d\'interroger l\'IA.</div>'
+    : '';
+  const nbOpts = [1, 2, 3, 4, 5, 6]
+    .map((n) => `<option value="${n}"${ai.nbVariantes === n ? ' selected' : ''}>${n} variante${n > 1 ? 's' : ''}</option>`)
+    .join('');
+
   return `
-    <div class="rs-slot-card" data-slot="ai-view">
-      <h2>Export &amp; Import IA</h2>
-      <p class="rs-slot-meta">
-        Projet actif : <strong>${_appEscapeHtml(state.activeProject.nom)}</strong> —
-        ${plan.piece.largeur} × ${plan.piece.profondeur} cm · ${plan.meubles.length} meuble(s) configuré(s).
-      </p>
-      <p>Cette vue accueillera la génération du paquet prompt + JSON, la copie en un clic et l'import tolérant des variantes IA (tranche #8).</p>
+    <div class="rs-ai-layout" data-slot="ai-view">
+      <section class="rs-panel">
+        <div class="rs-panel-head">
+          <div>
+            <h2>1. Paquet IA (Export)</h2>
+            <p class="rs-panel-sub">
+              Projet : <strong>${_appEscapeHtml(state.activeProject.nom)}</strong> —
+              ${plan.piece.largeur} × ${plan.piece.profondeur} cm · ${plan.meubles.length} meuble(s)
+            </p>
+          </div>
+          <div class="rs-export-group">
+            <button type="button" class="rs-btn rs-btn-sm" data-action="export-base-svg">Télécharger SVG</button>
+            <button type="button" class="rs-btn rs-btn-sm" data-action="export-base-png">Télécharger PNG</button>
+          </div>
+        </div>
+        ${noFurnitureWarn}
+        <div class="rs-grid-2">
+          <label class="rs-field">
+            <span class="rs-field-label">Nombre de variantes souhaitées</span>
+            <select class="rs-select" data-ai-field="nbVariantes">${nbOpts}</select>
+          </label>
+          <div class="rs-field" style="justify-content:flex-end">
+            <button type="button" class="rs-btn rs-btn-primary" data-action="copy-initial-prompt">Copier le paquet IA</button>
+          </div>
+        </div>
+        <label class="rs-field">
+          <span class="rs-field-label">Consigne libre (optionnelle)</span>
+          <textarea class="rs-textarea" rows="3" data-ai-field="userInstruction" placeholder="Ex. : priorité au télétravail sous la fenêtre, passage confortable vers le salon...">${_appEscapeHtml(ai.userInstruction || '')}</textarea>
+        </label>
+        <div class="rs-field">
+          <span class="rs-field-label">Aperçu du paquet IA généré (prompt + RoomSpecInput JSON)</span>
+          <pre class="rs-prompt-preview" data-region="ai-prompt-preview">${_appEscapeHtml(promptText)}</pre>
+        </div>
+      </section>
+      <section class="rs-panel">
+        <div class="rs-panel-head">
+          <div>
+            <h2>2. Réponse IA (Import JSON)</h2>
+            <p class="rs-panel-sub">Collez la réponse complète de l'IA (bloc <code>\`\`\`json</code> ou texte mixte acceptés).</p>
+          </div>
+        </div>
+        <label class="rs-field">
+          <span class="rs-field-label">JSON renvoyé par l'IA</span>
+          <textarea class="rs-textarea rs-input-mono" rows="12" data-ai-field="rawResponse" placeholder='{"variantes": [{"nom": "Variante A", "placements": [...]}]}'>${_appEscapeHtml(ai.rawResponse || '')}</textarea>
+        </label>
+        <div class="rs-section-actions">
+          <button type="button" class="rs-btn rs-btn-primary" data-action="import-ai-response">Importer les variantes</button>
+          <button type="button" class="rs-btn" data-action="clear-ai-response">Effacer</button>
+        </div>
+        <div class="rs-import-status" data-region="ai-import-status">
+          ${_appBuildAiImportStatusHtml(state)}
+        </div>
+      </section>
     </div>`;
 }
 
-function _appBuildVariantsSlotHtml(state) {
+function _appCircleIntersectsRect(cx, cy, r, rect) {
+  const px = Math.max(rect.x, Math.min(cx, rect.x + rect.w));
+  const py = Math.max(rect.y, Math.min(cy, rect.y + rect.h));
+  const dist = Math.hypot(cx - px, cy - py);
+  return dist < r - 1e-6;
+}
+
+function _appDoesGaugeCollide(plan, variant, gauge) {
+  if (!plan || !gauge) return false;
+  const W = plan.piece.largeur;
+  const H = plan.piece.profondeur;
+  const gx = Number(gauge.x);
+  const gy = Number(gauge.y);
+  const r = (gauge.diameter === 90 ? 90 : 70) / 2;
+  if (!Number.isFinite(gx) || !Number.isFinite(gy)) return false;
+
+  if (gx < r - 1e-6 || gy < r - 1e-6 || gx > W - r + 1e-6 || gy > H - r + 1e-6) {
+    return true;
+  }
+  for (const z of plan.zones_interdites || []) {
+    if (_appCircleIntersectsRect(gx, gy, r, { x: z.x, y: z.y, w: z.largeur, h: z.profondeur })) {
+      return true;
+    }
+  }
+  for (const fix of plan.fixes || []) {
+    const geom = getFixedGeometry(plan.piece, fix);
+    if (geom.bodyRect && _appCircleIntersectsRect(gx, gy, r, geom.bodyRect)) {
+      return true;
+    }
+  }
+  const byId = new Map((plan.meubles || []).map((m) => [m.id, m]));
+  for (const p of variant?.placements || []) {
+    const meuble = byId.get(p.id);
+    if (!meuble || meuble.au_sol) continue;
+    const solid = getFurnitureBoxes(meuble, p).solid;
+    if (_appCircleIntersectsRect(gx, gy, r, solid)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function _appGetActiveVariantIndex(project) {
+  const list = project?.variantes || [];
+  if (list.length === 0) return 0;
+  const idx = Number.isInteger(project.active_variant_index) ? project.active_variant_index : 0;
+  return Math.max(0, Math.min(idx, list.length - 1));
+}
+
+function _appRenderVariantSvg(state, overrideOpts = {}) {
+  const plan = state.activeProject.plan;
   const variants = state.activeProject.variantes || [];
-  const items = variants.length > 0
-    ? `<ul class="rs-slot-list">${variants.map((v, idx) => `<li>${_appEscapeHtml(v.nom || `Variante ${idx + 1}`)} (${(v.placements || []).length} placements)</li>`).join('')}</ul>`
-    : '<p class="rs-empty-hint">Aucune variante importée pour ce projet.</p>';
+  const idx = _appGetActiveVariantIndex(state.activeProject);
+  const variant = variants[idx] || null;
+  if (!variant) return _appRenderBaseSvg(state);
+  const report = overrideOpts.validationReport || validateVariant(plan, variant);
+  const vv = state.variantsView;
+  const gaugeEnabled = Boolean(state.layers.gauge && vv.gauge.enabled !== false);
+  const showGaugeLayer = Boolean(gaugeEnabled || vv.rulerActive || vv.ruler);
+
+  return renderPlanSvg(plan, {
+    variant,
+    validationReport: report,
+    layers: {
+      ...state.layers,
+      gauge: showGaugeLayer,
+    },
+    selected: vv.selectedFurnitureId ? { kind: 'meuble', id: vv.selectedFurnitureId } : null,
+    highlightedIssueIndex: vv.highlightedIssueIndex,
+    gauge: {
+      ...vv.gauge,
+      enabled: gaugeEnabled,
+      collides: _appDoesGaugeCollide(plan, variant, vv.gauge),
+    },
+    ruler: vv.ruler,
+    ...overrideOpts,
+  });
+}
+
+function _appRenderComparisonSvg(state, overrideOpts = {}) {
+  const plan = state.activeProject.plan;
+  const variants = state.activeProject.variantes || [];
+  const reports = variants.map((v) => validateVariant(plan, v));
+  const activeIdx = _appGetActiveVariantIndex(state.activeProject);
+  return renderComparisonSvg(plan, variants, reports, {
+    activeVariantIndex: activeIdx,
+    layers: {
+      ...state.layers,
+      gauge: false,
+    },
+    ...overrideOpts,
+  });
+}
+
+function _appBuildVariantTabsBarHtml(state) {
+  const plan = state.activeProject.plan;
+  const variants = state.activeProject.variantes || [];
+  const activeIdx = _appGetActiveVariantIndex(state.activeProject);
+  const mode = state.variantsView.displayMode;
+
+  const variantTabs = variants
+    .map((v, idx) => {
+      const rep = validateVariant(plan, v);
+      const badge = _appStatusBadgeInfo(rep.status);
+      const isAct = idx === activeIdx;
+      return `
+        <button type="button" class="rs-variant-tab${isAct ? ' is-active' : ''}" data-action="select-variant" data-variant-index="${idx}" aria-pressed="${isAct}">
+          <span class="rs-variant-tab-name">${_appEscapeHtml(v.nom || `Variante ${idx + 1}`)}</span>
+          <span class="rs-status-pill ${badge.cls}">${_appEscapeHtml(badge.label)} · ${rep.score}/100</span>
+        </button>`;
+    })
+    .join('');
 
   return `
-    <div class="rs-slot-card" data-slot="variants-view">
-      <h2>Variantes &amp; Validation</h2>
-      <p class="rs-slot-meta">
-        Projet actif : <strong>${_appEscapeHtml(state.activeProject.nom)}</strong> — ${variants.length} variante(s) enregistrée(s).
-      </p>
-      ${items}
-      <p>La scène interactive des variantes, la validation géométrique en temps réel, la jauge 70/90 cm et les relances IA seront branchées dans la tranche #8.</p>
+    <div class="rs-variant-tabs-bar no-print" data-region="variant-tabs">
+      <div class="rs-variant-tabs-list">${variantTabs}</div>
+      <div class="rs-mode-toggle" role="group" aria-label="Mode d'affichage des variantes">
+        <button type="button" class="rs-btn rs-btn-sm${mode === 'tabs' ? ' rs-btn-primary' : ''}" data-action="set-variant-mode" data-variant-mode="tabs">Onglets</button>
+        <button type="button" class="rs-btn rs-btn-sm${mode === 'comparison' ? ' rs-btn-primary' : ''}" data-action="set-variant-mode" data-variant-mode="comparison">Côte à côte</button>
+      </div>
+    </div>`;
+}
+
+function _appBuildVariantToolbarHtml(state, hist) {
+  const mode = state.variantsView.displayMode;
+  const layers = state.layers;
+  const defs = mode === 'comparison'
+    ? [
+      { key: 'grid', label: 'Grille' },
+      { key: 'dimensions', label: 'Cotations' },
+      { key: 'clearances', label: 'Débattements' },
+      { key: 'frontMargins', label: 'Marges avant' },
+      { key: 'semiFixed', label: 'Semi-fixes' },
+      { key: 'conflicts', label: 'Conflits' },
+    ]
+    : [
+      { key: 'grid', label: 'Grille (10/50 cm)' },
+      { key: 'dimensions', label: 'Cotations' },
+      { key: 'clearances', label: 'Débattements' },
+      { key: 'frontMargins', label: 'Marges avant' },
+      { key: 'semiFixed', label: 'Semi-fixes' },
+      { key: 'conflicts', label: 'Conflits' },
+      { key: 'gauge', label: 'Jauge 70/90 cm' },
+    ];
+  const checkboxes = defs
+    .map((d) => `<label class="rs-check-label"><input type="checkbox" data-layer-toggle="${d.key}"${layers[d.key] ? ' checked' : ''} /><span>${_appEscapeHtml(d.label)}</span></label>`)
+    .join('');
+
+  const exportButtons = mode === 'comparison'
+    ? `
+      <button type="button" class="rs-btn" data-action="export-comparison-svg">Télécharger SVG</button>
+      <button type="button" class="rs-btn" data-action="export-comparison-png">Télécharger PNG</button>
+      <button type="button" class="rs-btn" data-action="print-plan">Imprimer (A4)</button>`
+    : `
+      <button type="button" class="rs-btn" data-action="export-variant-svg">Télécharger SVG</button>
+      <button type="button" class="rs-btn" data-action="export-variant-png">Télécharger PNG</button>
+      <button type="button" class="rs-btn" data-action="print-plan">Imprimer (A4)</button>`;
+
+  let interactiveTools = '';
+  if (mode === 'tabs') {
+    const vv = state.variantsView;
+    const canUndo = Boolean(hist?.undo?.length);
+    const canRedo = Boolean(hist?.redo?.length);
+    interactiveTools = `
+      <div class="rs-variant-controls-row">
+        <div class="rs-tool-cluster">
+          <button type="button" class="rs-btn rs-btn-sm" data-action="variant-undo"${canUndo ? '' : ' disabled'} title="Annuler (Ctrl+Z)">↶ Annuler</button>
+          <button type="button" class="rs-btn rs-btn-sm" data-action="variant-redo"${canRedo ? '' : ' disabled'} title="Rétablir (Ctrl+Y)">↷ Rétablir</button>
+          <button type="button" class="rs-btn rs-btn-sm" data-action="variant-reset-snapshot">Réinitialiser à l'import IA</button>
+        </div>
+        <div class="rs-tool-cluster">
+          <label class="rs-check-label">
+            <input type="checkbox" data-snap-toggle="enabled"${vv.snap.enabled ? ' checked' : ''} />
+            <span>Aimantation (≤ 6 cm)</span>
+          </label>
+          <select class="rs-select rs-select-compact" aria-label="Pas de grille" data-snap-grid>
+            <option value="1"${vv.snap.gridStep === 1 ? ' selected' : ''}>Grille 1 cm</option>
+            <option value="5"${vv.snap.gridStep === 5 ? ' selected' : ''}>Grille 5 cm</option>
+          </select>
+        </div>
+        <div class="rs-tool-cluster">
+          <button type="button" class="rs-btn rs-btn-sm${vv.gauge.diameter === 70 && state.layers.gauge ? ' rs-btn-primary' : ''}" data-action="set-gauge-diameter" data-diameter="70">Ø 70 cm</button>
+          <button type="button" class="rs-btn rs-btn-sm${vv.gauge.diameter === 90 && state.layers.gauge ? ' rs-btn-primary' : ''}" data-action="set-gauge-diameter" data-diameter="90">Ø 90 cm</button>
+          <button type="button" class="rs-btn rs-btn-sm${vv.rulerActive ? ' rs-btn-primary' : ''}" data-action="toggle-ruler">Règle 2 pts</button>
+          ${vv.ruler ? '<button type="button" class="rs-btn rs-btn-sm" data-action="clear-ruler">Effacer règle</button>' : ''}
+        </div>
+      </div>`;
+  }
+
+  return `
+    <div class="rs-toolbar-top">
+      <div class="rs-layers-group">${checkboxes}</div>
+      <div class="rs-export-group">${exportButtons}</div>
+    </div>
+    ${interactiveTools}`;
+}
+
+const _appHandledKeyEvents = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+
+function _appComputeSnapPosition(plan, variant, furnitureId, rawX, rawY, snapOpts) {
+  const rx = Math.round(Number(rawX));
+  const ry = Math.round(Number(rawY));
+  if (!snapOpts || !snapOpts.enabled) {
+    return { x: rx, y: ry };
+  }
+
+  const meuble = (plan.meubles || []).find((m) => m && m.id === furnitureId);
+  const placement = (variant?.placements || []).find((p) => p && p.id === furnitureId);
+  if (!meuble || !placement) {
+    return { x: rx, y: ry };
+  }
+
+  const solid = getFurnitureBoxes(meuble, placement).solid;
+  const w = solid.w;
+  const h = solid.h;
+  const W = plan.piece.largeur;
+  const H = plan.piece.profondeur;
+  const threshold = 6;
+  const gridStep = snapOpts.gridStep === 5 ? 5 : 1;
+
+  const xTargets = [0, W - w];
+  const yTargets = [0, H - h];
+
+  const pushRectEdges = (rect) => {
+    if (!rect) return;
+    xTargets.push(rect.x, rect.x + rect.w, rect.x - w, rect.x + rect.w - w);
+    yTargets.push(rect.y, rect.y + rect.h, rect.y - h, rect.y + rect.h - h);
+  };
+
+  for (const z of plan.zones_interdites || []) {
+    pushRectEdges({ x: z.x, y: z.y, w: z.largeur, h: z.profondeur });
+  }
+  for (const fix of plan.fixes || []) {
+    const geom = getFixedGeometry(plan.piece, fix);
+    if (geom.bodyRect) pushRectEdges(geom.bodyRect);
+  }
+  const byId = new Map((plan.meubles || []).map((m) => [m.id, m]));
+  for (const other of variant?.placements || []) {
+    if (!other || other.id === furnitureId) continue;
+    const om = byId.get(other.id);
+    if (!om) continue;
+    pushRectEdges(getFurnitureBoxes(om, other).solid);
+  }
+
+  const snapAxis = (rawVal, targets) => {
+    let bestTarget = null;
+    let bestDist = Infinity;
+    for (const target of targets) {
+      const dist = Math.abs(rawVal - target);
+      if (dist <= threshold && dist < bestDist) {
+        bestDist = dist;
+        bestTarget = target;
+      }
+    }
+    if (bestTarget !== null) return Math.round(bestTarget);
+    return Math.round(rawVal / gridStep) * gridStep;
+  };
+
+  return {
+    x: snapAxis(rawX, xTargets),
+    y: snapAxis(rawY, yTargets),
+  };
+}
+
+function _appBuildVariantValidationCardHtml(state) {
+  const plan = state.activeProject.plan;
+  const variants = state.activeProject.variantes || [];
+  const activeIdx = _appGetActiveVariantIndex(state.activeProject);
+  const variant = variants[activeIdx];
+  if (!variant) return '';
+
+  const report = validateVariant(plan, variant);
+  const badge = _appStatusBadgeInfo(report.status);
+  const vv = state.variantsView;
+  const hiIdx = vv.highlightedIssueIndex;
+
+  const goulotText = report.metrics.plus_petit_goulot_cm !== null
+    ? `${report.metrics.plus_petit_goulot_cm} cm`
+    : 'Aucun (< 70 cm)';
+
+  const breakdownItems = report.scoreBreakdown.length === 0
+    ? '<p class="rs-empty-hint">Aucune pénalité appliquée.</p>'
+    : `<ul class="rs-breakdown-list">${report.scoreBreakdown.map((b) => `
+      <li class="rs-breakdown-item">
+        <span>${_appEscapeHtml(b.label)}</span>
+        <strong class="rs-delta">${b.delta}</strong>
+      </li>`).join('')}</ul>`;
+
+  const issuesHtml = report.issues.length === 0
+    ? '<p class="rs-empty-hint">Aucun conflit ou avertissement géométrique détecté.</p>'
+    : `<div class="rs-issue-list">${report.issues.map((issue, idx) => {
+      const isErr = issue.severity === 'error';
+      const isHi = hiIdx === idx;
+      return `
+        <button type="button" class="rs-issue-btn ${isErr ? 'is-error' : 'is-warning'}${isHi ? ' is-highlighted' : ''}" data-action="highlight-issue" data-issue-index="${idx}">
+          <span class="rs-issue-tag">${isErr ? 'BLOQUANT' : 'AVERT.'}</span>
+          <span class="rs-issue-msg">${_appEscapeHtml(issue.message)}</span>
+        </button>`;
+    }).join('')}</div>`;
+
+  const ceilingHint = report.errorCount > 0
+    ? '<div class="rs-score-cap-note">Plafonné à 49/100 tant qu\'une erreur bloquante subsiste.</div>'
+    : '';
+
+  return `
+    <div class="rs-validation-head">
+      <div>
+        <span class="rs-status-pill ${badge.cls}">${_appEscapeHtml(badge.label)}</span>
+        <div class="rs-validation-counts">${report.errorCount} erreur(s) bloquante(s) · ${report.warningCount} avertissement(s)</div>
+      </div>
+      <div class="rs-score-box">
+        <span class="rs-score-num">${report.score}/100</span>
+      </div>
+    </div>
+    ${ceilingHint}
+    <div class="rs-metrics-strip rs-metrics-strip-compact">
+      <div class="rs-metric">
+        <span class="rs-metric-label">Surface utile</span>
+        <span class="rs-metric-value">${_appFormatAreaM2(report.metrics.surface_utile_cm2)} m²</span>
+      </div>
+      <div class="rs-metric">
+        <span class="rs-metric-label">Surface libre</span>
+        <span class="rs-metric-value">${report.metrics.surface_libre_pct} %</span>
+      </div>
+      <div class="rs-metric">
+        <span class="rs-metric-label">Plus petit goulot</span>
+        <span class="rs-metric-value">${_appEscapeHtml(goulotText)}</span>
+      </div>
+    </div>
+    <details class="rs-subdetails" open>
+      <summary class="rs-subdetails-summary">Détail du score (${report.scoreBreakdown.length})</summary>
+      ${breakdownItems}
+    </details>
+    <details class="rs-subdetails" open>
+      <summary class="rs-subdetails-summary">Conflits &amp; goulots (${report.issues.length}) — cliquer pour localiser</summary>
+      ${issuesHtml}
+    </details>`;
+}
+
+function _appBuildVariantInspectorHtml(state) {
+  const plan = state.activeProject.plan;
+  const variants = state.activeProject.variantes || [];
+  const variant = variants[_appGetActiveVariantIndex(state.activeProject)];
+  const selId = state.variantsView.selectedFurnitureId;
+
+  if (!variant || !selId) {
+    return `
+      <div class="rs-inspector-head">
+        <strong>Inspecteur rapide</strong>
+      </div>
+      <p class="rs-empty-hint">Cliquez sur un meuble sur le plan pour l'inspecter, le déplacer (flèches ±1 cm / Shift ±5 cm) ou le pivoter (R / Shift+R).</p>`;
+  }
+
+  const meuble = (plan.meubles || []).find((m) => m && m.id === selId);
+  const placement = (variant.placements || []).find((p) => p && p.id === selId);
+  if (!meuble || !placement) {
+    return `
+      <div class="rs-inspector-head">
+        <strong>Inspecteur rapide</strong>
+      </div>
+      <p class="rs-empty-hint">Ce meuble n'est pas présent dans les placements de cette variante.</p>`;
+  }
+
+  const allowedRots = Array.isArray(meuble.rotations) && meuble.rotations.length > 0
+    ? meuble.rotations
+    : _appValidRotations;
+  const rotOpts = _appValidRotations
+    .map((deg) => {
+      const allowed = allowedRots.includes(deg);
+      const tag = allowed ? `${deg}° → ${CANONICAL_FACE_AVANT[deg]}` : `${deg}° (non autorisée)`;
+      return `<option value="${deg}"${placement.rotation === deg ? ' selected' : ''}>${_appEscapeHtml(tag)}</option>`;
+    })
+    .join('');
+
+  return `
+    <div class="rs-inspector-head">
+      <div>
+        <strong>${_appEscapeHtml(meuble.nom || meuble.id)}</strong>
+        <div class="rs-item-id-tag">${meuble.largeur}×${meuble.profondeur} cm · h=${meuble.hauteur ?? 75} cm${meuble.au_sol ? ' · au sol' : ''}</div>
+      </div>
+      <button type="button" class="rs-btn rs-btn-sm" data-action="variant-reset-furniture" data-id="${_appEscapeHtml(selId)}">Réinit. meuble</button>
+    </div>
+    <div class="rs-grid-2">
+      <label class="rs-field">
+        <span class="rs-field-label">X (cm)</span>
+        <input class="rs-input rs-input-mono" type="number" value="${placement.x}" data-variant-inspector="x" data-id="${_appEscapeHtml(selId)}" />
+      </label>
+      <label class="rs-field">
+        <span class="rs-field-label">Y (cm)</span>
+        <input class="rs-input rs-input-mono" type="number" value="${placement.y}" data-variant-inspector="y" data-id="${_appEscapeHtml(selId)}" />
+      </label>
+    </div>
+    <div class="rs-grid-2">
+      <label class="rs-field">
+        <span class="rs-field-label">Rotation / Face avant</span>
+        <select class="rs-select" data-variant-inspector="rotation" data-id="${_appEscapeHtml(selId)}">${rotOpts}</select>
+      </label>
+      <div class="rs-field" style="justify-content:flex-end">
+        <div class="rs-section-actions">
+          <button type="button" class="rs-btn rs-btn-sm" data-action="variant-rotate" data-id="${_appEscapeHtml(selId)}" title="Rotation autorisée suivante (R)">Pivoter (R)</button>
+          <button type="button" class="rs-btn rs-btn-sm" data-action="variant-rotate-force" data-id="${_appEscapeHtml(selId)}" title="Forcer +90° (Shift+R)">+90° forcé</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+function _appBuildVariantRelanceHtml(state) {
+  const instr = state.variantsView?.refinementInstruction || '';
+  return `
+    <div class="rs-relance-box">
+      <strong>Boucle de relance IA</strong>
+      <p class="rs-panel-sub">Copie les placements actuels (retouches manuelles incluses) avec les mesures exactes en cm.</p>
+      <div class="rs-section-actions">
+        <button type="button" class="rs-btn rs-btn-primary rs-btn-sm" data-action="copy-correction-prompt">Copier relance corrections</button>
+      </div>
+      <label class="rs-field" style="margin-top:8px">
+        <span class="rs-field-label">Consigne libre pour affinage</span>
+        <textarea class="rs-textarea" rows="2" data-variant-field="refinementInstruction" placeholder="Ex. : garde le bureau ici mais propose 2 options pour le coin lecture...">${_appEscapeHtml(instr)}</textarea>
+      </label>
+      <div class="rs-section-actions">
+        <button type="button" class="rs-btn rs-btn-sm" data-action="copy-refinement-prompt">Copier relance d'affinage</button>
+      </div>
+    </div>`;
+}
+
+function _appBuildVariantPanelHtml(state) {
+  const variants = state.activeProject.variantes || [];
+  const activeIdx = _appGetActiveVariantIndex(state.activeProject);
+  const variant = variants[activeIdx];
+  if (!variant) return '';
+
+  const strengthsHtml = Array.isArray(variant.points_forts) && variant.points_forts.length > 0
+    ? `<ul class="rs-notes-list">${variant.points_forts.map((t) => `<li>${_appEscapeHtml(t)}</li>`).join('')}</ul>`
+    : '<p class="rs-empty-hint">Aucun point fort renseigné.</p>';
+
+  const tradeoffsHtml = Array.isArray(variant.compromis) && variant.compromis.length > 0
+    ? `<ul class="rs-notes-list">${variant.compromis.map((t) => `<li>${_appEscapeHtml(t)}</li>`).join('')}</ul>`
+    : '<p class="rs-empty-hint">Aucun compromis renseigné.</p>';
+
+  return `
+    <div class="rs-panel rs-validation-card" data-region="variant-validation">
+      ${_appBuildVariantValidationCardHtml(state)}
+    </div>
+
+    <div class="rs-panel" data-region="variant-inspector">
+      ${_appBuildVariantInspectorHtml(state)}
+    </div>
+
+    <div class="rs-panel" data-region="variant-notes">
+      <details class="rs-subdetails" open>
+        <summary class="rs-subdetails-summary">Points forts (${(variant.points_forts || []).length})</summary>
+        ${strengthsHtml}
+      </details>
+      <details class="rs-subdetails" open>
+        <summary class="rs-subdetails-summary">Compromis (${(variant.compromis || []).length})</summary>
+        ${tradeoffsHtml}
+      </details>
+    </div>
+
+    <div class="rs-panel" data-region="variant-relance">
+      ${_appBuildVariantRelanceHtml(state)}
+    </div>`;
+}
+
+function _appBuildVariantFooterHtml(state) {
+  const vv = state.variantsView;
+  if (vv.displayMode === 'comparison') {
+    return '<span>Vue comparative côte à côte à échelle synchronisée. Cliquez sur une carte pour basculer en édition détaillée.</span>';
+  }
+  const plan = state.activeProject.plan;
+  const variant = (state.activeProject.variantes || [])[_appGetActiveVariantIndex(state.activeProject)];
+  let text = 'Cliquez sur un meuble pour le déplacer (glisser-déposer ou flèches ±1 cm / Shift ±5 cm) ou pivoter (R / Shift+R).';
+  if (vv.ruler) {
+    const dist = Math.round(Math.hypot(vv.ruler.x2 - vv.ruler.x1, vv.ruler.y2 - vv.ruler.y1));
+    text = `Règle : ${dist} cm — de (${Math.round(vv.ruler.x1)}, ${Math.round(vv.ruler.y1)}) à (${Math.round(vv.ruler.x2)}, ${Math.round(vv.ruler.y2)}).`;
+  } else {
+    if (vv.selectedFurnitureId && variant) {
+      const meuble = (plan.meubles || []).find((m) => m.id === vv.selectedFurnitureId);
+      const placement = (variant.placements || []).find((p) => p.id === vv.selectedFurnitureId);
+      if (meuble && placement) {
+        text = `Meuble sélectionné : ${meuble.nom || meuble.id} — x=${placement.x} cm, y=${placement.y} cm, rot=${placement.rotation}° (${placement.face_avant || CANONICAL_FACE_AVANT[placement.rotation] || '?'})`;
+      }
+    }
+    if (state.layers.gauge && vv.gauge.enabled !== false) {
+      const collides = _appDoesGaugeCollide(plan, variant, vv.gauge);
+      const gaugeNote = `Jauge Ø ${vv.gauge.diameter} cm (${vv.gauge.x}, ${vv.gauge.y}) : ${collides ? 'collision solide' : 'passage libre'}`;
+      text = vv.selectedFurnitureId ? `${text} · ${gaugeNote}` : gaugeNote;
+    }
+  }
+  return `
+    <span data-region="variant-selection-readout">${_appEscapeHtml(text)}</span>
+    <div class="rs-legend">
+      <span class="rs-legend-item"><i class="rs-swatch rs-swatch-front"></i> Marge avant</span>
+      <span class="rs-legend-item"><i class="rs-swatch rs-swatch-error"></i> Bloquant</span>
+      <span class="rs-legend-item"><i class="rs-swatch rs-swatch-warning"></i> Avert. / Goulot</span>
+    </div>`;
+}
+
+function _appBuildVariantsSlotHtml(state, hist) {
+  const variants = state.activeProject.variantes || [];
+  if (variants.length === 0) {
+    return `
+      <div class="rs-slot-card" data-slot="variants-view">
+        <h2>Variantes &amp; Validation</h2>
+        <p class="rs-empty-hint">Aucune variante importée pour ce projet. Générez un paquet IA et importez la réponse JSON.</p>
+        <div class="rs-section-actions" style="justify-content:center;margin-top:12px">
+          <button type="button" class="rs-btn rs-btn-primary" data-action="switch-view" data-view-target="ai">Aller à Export &amp; Import IA</button>
+        </div>
+      </div>`;
+  }
+
+  const mode = state.variantsView.displayMode;
+  const tabsBar = _appBuildVariantTabsBarHtml(state);
+  const toolbarHtml = _appBuildVariantToolbarHtml(state, hist);
+  const footerHtml = _appBuildVariantFooterHtml(state);
+
+  if (mode === 'comparison') {
+    const compSvg = _appRenderComparisonSvg(state);
+    return `
+      <div class="rs-variants-shell" data-slot="variants-view">
+        ${tabsBar}
+        <div class="rs-stage-toolbar no-print" data-region="variant-toolbar">${toolbarHtml}</div>
+        <div class="rs-svg-frame">
+          <div class="rs-svg-stage" data-region="variant-stage" data-svg-stage="comparison">${compSvg}</div>
+        </div>
+        <div class="rs-stage-footer" data-region="variant-footer">${footerHtml}</div>
+      </div>`;
+  }
+
+  const varSvg = _appRenderVariantSvg(state);
+  const panelHtml = _appBuildVariantPanelHtml(state);
+  return `
+    <div class="rs-variants-shell" data-slot="variants-view">
+      ${tabsBar}
+      <div class="rs-workspace">
+        <aside class="rs-sidebar rs-variants-sidebar no-print" data-region="variant-panel">${panelHtml}</aside>
+        <div class="rs-stage-column">
+          <div class="rs-stage-toolbar no-print" data-region="variant-toolbar">${toolbarHtml}</div>
+          <div class="rs-svg-frame">
+            <div class="rs-svg-stage" data-region="variant-stage" data-svg-stage="variants"${state.variantsView.rulerActive ? ' data-ruler-active="true"' : ''}>${varSvg}</div>
+          </div>
+          <div class="rs-stage-footer" data-region="variant-footer">${footerHtml}</div>
+        </div>
+      </div>
     </div>`;
 }
 
@@ -1017,7 +1676,7 @@ function _appRenderBaseSvg(state) {
   });
 }
 
-function _appBuildFullHtml(state) {
+function _appBuildFullHtml(state, activeHist = null) {
   const proj = state.activeProject;
   const svgHtml = _appRenderBaseSvg(state);
   const feedbackHtml = _appBuildFeedbackHtml(state);
@@ -1044,7 +1703,7 @@ function _appBuildFullHtml(state) {
         </div>
       </section>
       <section class="rs-view" data-view="ai"${state.activeView === 'ai' ? '' : ' hidden'} data-region="ai-slot">${_appBuildAiSlotHtml(state)}</section>
-      <section class="rs-view" data-view="variants"${state.activeView === 'variants' ? '' : ' hidden'} data-region="variants-slot">${_appBuildVariantsSlotHtml(state)}</section>
+      <section class="rs-view" data-view="variants"${state.activeView === 'variants' ? '' : ' hidden'} data-region="variants-slot">${_appBuildVariantsSlotHtml(state, activeHist)}</section>
     </main>`;
 }
 
@@ -1053,9 +1712,90 @@ export function initApp(rootEl, adapters = {}) {
   const store = createProjectStore(resolved.storage);
 
   let catalog = store.loadAll();
+  const initialProject = catalog.projects.find((p) => p.id === catalog.active_project_id) || catalog.projects[0];
+
+  function _loadSnapshotsStore() {
+    try {
+      if (resolved.storage && typeof resolved.storage.getItem === 'function') {
+        const raw = resolved.storage.getItem(_appSnapshotStorageKey);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            return parsed;
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed snapshot store
+    }
+    return {};
+  }
+
+  const _snapshotStore = _loadSnapshotsStore();
+  const _historyByVariant = new Map();
+
+  function _persistSnapshotsStore() {
+    try {
+      if (resolved.storage && typeof resolved.storage.setItem === 'function') {
+        resolved.storage.setItem(_appSnapshotStorageKey, JSON.stringify(_snapshotStore));
+      }
+    } catch {
+      // Ignore storage write errors for auxiliary snapshot store
+    }
+  }
+
+  function _ensureProjectSnapshots(project, forceReplace = false) {
+    if (!project || !project.id) return;
+    const list = Array.isArray(project.variantes) ? project.variantes : [];
+    if (forceReplace || !Array.isArray(_snapshotStore[project.id])) {
+      _snapshotStore[project.id] = list.map((v) => _appClone(v?.placements || []));
+      _persistSnapshotsStore();
+    } else {
+      const arr = _snapshotStore[project.id];
+      let changed = false;
+      for (let i = 0; i < list.length; i += 1) {
+        if (!Array.isArray(arr[i])) {
+          arr[i] = _appClone(list[i]?.placements || []);
+          changed = true;
+        }
+      }
+      if (arr.length > list.length) {
+        arr.length = list.length;
+        changed = true;
+      }
+      if (changed) _persistSnapshotsStore();
+    }
+  }
+
+  function _clearProjectHistory(projectId) {
+    const prefix = `${projectId}:`;
+    for (const key of [..._historyByVariant.keys()]) {
+      if (key.startsWith(prefix)) _historyByVariant.delete(key);
+    }
+  }
+
+  function _getVariantHistory(projectId, variantIndex) {
+    const key = `${projectId}:${variantIndex}`;
+    if (!_historyByVariant.has(key)) {
+      _historyByVariant.set(key, { undo: [], redo: [] });
+    }
+    return _historyByVariant.get(key);
+  }
+
+  function _pushUndoSnapshot(projectId, variantIndex, prevPlacements) {
+    const hist = _getVariantHistory(projectId, variantIndex);
+    hist.undo.push(_appClone(prevPlacements));
+    if (hist.undo.length > _appMaxUndoSteps) {
+      hist.undo.splice(0, hist.undo.length - _appMaxUndoSteps);
+    }
+    hist.redo = [];
+  }
+
+  _ensureProjectSnapshots(initialProject);
+
   const state = {
     catalog,
-    activeProject: catalog.projects.find((p) => p.id === catalog.active_project_id) || catalog.projects[0],
+    activeProject: initialProject,
     activeView: 'base',
     layers: {
       grid: true,
@@ -1070,6 +1810,27 @@ export function initApp(rootEl, adapters = {}) {
     projectDialog: null,
     feedback: null,
     dragging: null,
+    aiExport: {
+      nbVariantes: 3,
+      userInstruction: '',
+      rawResponse: '',
+      lastImportResult: null,
+    },
+    variantsView: {
+      displayMode: 'tabs',
+      selectedFurnitureId: null,
+      highlightedIssueIndex: null,
+      snap: { enabled: true, gridStep: 5 },
+      gauge: {
+        enabled: false,
+        x: Math.round(initialProject.plan.piece.largeur / 2),
+        y: Math.round(initialProject.plan.piece.profondeur / 2),
+        diameter: 70,
+      },
+      rulerActive: false,
+      ruler: null,
+      refinementInstruction: '',
+    },
   };
 
   function _syncActiveFromCatalog(nextCatalog) {
@@ -1077,6 +1838,7 @@ export function initApp(rootEl, adapters = {}) {
     state.activeProject =
       nextCatalog.projects.find((p) => p.id === nextCatalog.active_project_id)
       || nextCatalog.projects[0];
+    _ensureProjectSnapshots(state.activeProject);
   }
 
   function _setFeedback(kind, message) {
@@ -1087,9 +1849,13 @@ export function initApp(rootEl, adapters = {}) {
     return Boolean(el && typeof el.querySelector === 'function' && typeof el.addEventListener === 'function');
   }
 
+  function _currentHist() {
+    return _getVariantHistory(state.activeProject.id, _appGetActiveVariantIndex(state.activeProject));
+  }
+
   function _renderAll() {
     if (!rootEl) return;
-    rootEl.innerHTML = _appBuildFullHtml(state);
+    rootEl.innerHTML = _appBuildFullHtml(state, _currentHist());
   }
 
   function _renderTargeted(targets = []) {
@@ -1149,14 +1915,83 @@ export function initApp(rootEl, adapters = {}) {
       const el = rootEl.querySelector('[data-region="print-header"]');
       if (el) {
         const p = state.activeProject;
-        el.innerHTML = `<strong>${_appEscapeHtml(p.nom)}</strong><span>${p.plan.piece.largeur} × ${p.plan.piece.profondeur} cm</span>`;
+        let sub = `${p.plan.piece.largeur} × ${p.plan.piece.profondeur} cm`;
+        if (state.activeView === 'variants' && (p.variantes || []).length > 0) {
+          if (state.variantsView.displayMode === 'comparison') {
+            sub = `${sub} — Comparatif (${p.variantes.length} variantes)`;
+          } else {
+            const v = p.variantes[_appGetActiveVariantIndex(p)];
+            const rep = validateVariant(p.plan, v);
+            sub = `${sub} — ${v?.nom || 'Variante'} (${rep.score}/100)`;
+          }
+        }
+        el.innerHTML = `<strong>${_appEscapeHtml(p.nom)}</strong><span>${_appEscapeHtml(sub)}</span>`;
       }
+    }
+    if (byTarget.has('aiPrompt')) {
+      const el = rootEl.querySelector('[data-region="ai-prompt-preview"]');
+      if (el) {
+        el.textContent = buildInitialPrompt(state.activeProject.plan, {
+          nbVariantes: state.aiExport.nbVariantes,
+          userInstruction: state.aiExport.userInstruction,
+        });
+      }
+    }
+    if (byTarget.has('aiImportStatus')) {
+      const el = rootEl.querySelector('[data-region="ai-import-status"]');
+      if (el) el.innerHTML = _appBuildAiImportStatusHtml(state);
+    }
+    if (byTarget.has('variantTabs')) {
+      const el = rootEl.querySelector('[data-region="variant-tabs"]');
+      if (el) {
+        const wrapper = _appBuildVariantTabsBarHtml(state);
+        el.innerHTML = wrapper.replace(/^<div[^>]*>/, '').replace(/<\/div>$/, '');
+      }
+    }
+    if (byTarget.has('variantToolbar')) {
+      const el = rootEl.querySelector('[data-region="variant-toolbar"]');
+      if (el) el.innerHTML = _appBuildVariantToolbarHtml(state, _currentHist());
+    }
+    if (byTarget.has('variantStage')) {
+      const el = rootEl.querySelector('[data-region="variant-stage"]');
+      if (el) {
+        if (typeof el.setAttribute === 'function' && typeof el.removeAttribute === 'function') {
+          if (state.variantsView.rulerActive && state.variantsView.displayMode === 'tabs') {
+            el.setAttribute('data-ruler-active', 'true');
+          } else {
+            el.removeAttribute('data-ruler-active');
+          }
+        }
+        el.innerHTML = state.variantsView.displayMode === 'comparison'
+          ? _appRenderComparisonSvg(state)
+          : _appRenderVariantSvg(state);
+      }
+    }
+    if (byTarget.has('variantPanel')) {
+      const el = rootEl.querySelector('[data-region="variant-panel"]');
+      if (el) el.innerHTML = _appBuildVariantPanelHtml(state);
+    }
+    if (byTarget.has('variantValidation')) {
+      const el = rootEl.querySelector('[data-region="variant-validation"]');
+      if (el) el.innerHTML = _appBuildVariantValidationCardHtml(state);
+    }
+    if (byTarget.has('variantInspector')) {
+      const el = rootEl.querySelector('[data-region="variant-inspector"]');
+      if (el) el.innerHTML = _appBuildVariantInspectorHtml(state);
+    }
+    if (byTarget.has('variantRelance')) {
+      const el = rootEl.querySelector('[data-region="variant-relance"]');
+      if (el) el.innerHTML = _appBuildVariantRelanceHtml(state);
+    }
+    if (byTarget.has('variantFooter')) {
+      const el = rootEl.querySelector('[data-region="variant-footer"]');
+      if (el) el.innerHTML = _appBuildVariantFooterHtml(state);
     }
     if (byTarget.has('slots')) {
       const aiEl = rootEl.querySelector('[data-region="ai-slot"]');
       if (aiEl) aiEl.innerHTML = _appBuildAiSlotHtml(state);
       const varEl = rootEl.querySelector('[data-region="variants-slot"]');
-      if (varEl) varEl.innerHTML = _appBuildVariantsSlotHtml(state);
+      if (varEl) varEl.innerHTML = _appBuildVariantsSlotHtml(state, _currentHist());
     }
   }
 
@@ -1180,12 +2015,28 @@ export function initApp(rootEl, adapters = {}) {
     return state.activeView;
   }
 
+  function _resetProjectViewContext() {
+    const piece = state.activeProject.plan.piece;
+    state.selected = null;
+    state.projectDialog = null;
+    state.dragging = null;
+    state.aiExport.lastImportResult = null;
+    state.variantsView.selectedFurnitureId = null;
+    state.variantsView.highlightedIssueIndex = null;
+    state.variantsView.rulerActive = false;
+    state.variantsView.ruler = null;
+    state.variantsView.gauge = {
+      ...state.variantsView.gauge,
+      x: Math.round(piece.largeur / 2),
+      y: Math.round(piece.profondeur / 2),
+    };
+  }
+
   function createProject(name) {
     const clean = typeof name === 'string' && name.trim() ? name.trim() : 'Nouvelle pièce';
     const created = store.createProject(clean);
     _syncActiveFromCatalog(store.loadAll());
-    state.selected = null;
-    state.projectDialog = null;
+    _resetProjectViewContext();
     _setFeedback('success', `Projet « ${created.nom} » créé.`);
     _renderTargeted(['all']);
     return { ok: true, project: _appClone(created) };
@@ -1219,9 +2070,12 @@ export function initApp(rootEl, adapters = {}) {
   function duplicateProject(projectId = state.activeProject.id) {
     try {
       const copy = store.duplicateProject(projectId);
+      if (Array.isArray(_snapshotStore[projectId])) {
+        _snapshotStore[copy.id] = _appClone(_snapshotStore[projectId]);
+        _persistSnapshotsStore();
+      }
       _syncActiveFromCatalog(store.loadAll());
-      state.selected = null;
-      state.projectDialog = null;
+      _resetProjectViewContext();
       _setFeedback('success', `Projet dupliqué : « ${copy.nom} ».`);
       _renderTargeted(['all']);
       return { ok: true, project: _appClone(copy) };
@@ -1236,8 +2090,7 @@ export function initApp(rootEl, adapters = {}) {
     try {
       const target = store.setActive(projectId);
       _syncActiveFromCatalog(store.loadAll());
-      state.selected = null;
-      state.projectDialog = null;
+      _resetProjectViewContext();
       _setFeedback(null, null);
       _renderTargeted(['all']);
       return { ok: true, project: _appClone(target) };
@@ -1252,9 +2105,11 @@ export function initApp(rootEl, adapters = {}) {
     try {
       const target = state.catalog.projects.find((p) => p.id === projectId);
       const nextCatalog = store.deleteProject(projectId);
+      delete _snapshotStore[projectId];
+      _persistSnapshotsStore();
+      _clearProjectHistory(projectId);
       _syncActiveFromCatalog(nextCatalog);
-      state.selected = null;
-      state.projectDialog = null;
+      _resetProjectViewContext();
       _setFeedback('info', target ? `Projet « ${target.nom} » supprimé.` : 'Projet supprimé.');
       _renderTargeted(['all']);
       return { ok: true };
@@ -1279,8 +2134,7 @@ export function initApp(rootEl, adapters = {}) {
     try {
       const imported = store.importProjectJson(jsonText);
       _syncActiveFromCatalog(store.loadAll());
-      state.selected = null;
-      state.projectDialog = null;
+      _resetProjectViewContext();
       _setFeedback('success', `Projet importé : « ${imported.nom} ».`);
       _renderTargeted(['all']);
       return { ok: true, project: _appClone(imported) };
@@ -1797,7 +2651,10 @@ export function initApp(rootEl, adapters = {}) {
       return state.layers;
     }
     state.layers[layerKey] = Boolean(enabled);
-    _renderTargeted(['toolbar', 'svg']);
+    if (layerKey === 'gauge') {
+      state.variantsView.gauge.enabled = Boolean(enabled);
+    }
+    _renderTargeted(['toolbar', 'svg', 'variantToolbar', 'variantStage']);
     return _appClone(state.layers);
   }
 
@@ -1816,6 +2673,42 @@ export function initApp(rootEl, adapters = {}) {
 
   function startDrag(kind, id, svgPoint) {
     const plan = state.activeProject.plan;
+
+    if (kind === 'meuble') {
+      const variant = _getActiveVariant();
+      const vIdx = _getActiveVariantIndex();
+      const placement = variant?.placements?.find((p) => p && p.id === id);
+      if (!variant || !placement) return false;
+      const prevSel = state.variantsView.selectedFurnitureId;
+      state.variantsView.selectedFurnitureId = id;
+      state.dragging = {
+        kind: 'meuble',
+        id,
+        variantIndex: vIdx,
+        startPt: { x: svgPoint.x, y: svgPoint.y },
+        startX: placement.x,
+        startY: placement.y,
+        initialPlacements: _appClone(variant.placements),
+        moved: false,
+      };
+      if (prevSel !== id) {
+        _renderTargeted(['variantStage', 'variantInspector', 'variantFooter']);
+      }
+      return true;
+    }
+
+    if (kind === 'gauge') {
+      state.dragging = {
+        kind: 'gauge',
+        id: 'gauge',
+        startPt: { x: svgPoint.x, y: svgPoint.y },
+        startX: state.variantsView.gauge.x,
+        startY: state.variantsView.gauge.y,
+        moved: false,
+      };
+      return true;
+    }
+
     const selKind = kind === 'zone_interdite_resize' ? 'zone_interdite' : kind;
     const prevSel = state.selected;
     state.selected = { kind: selKind, id };
@@ -1880,6 +2773,39 @@ export function initApp(rootEl, adapters = {}) {
     const plan = state.activeProject.plan;
     const dx = svgPoint.x - drag.startPt.x;
     const dy = svgPoint.y - drag.startPt.y;
+
+    if (drag.kind === 'meuble') {
+      const variant = (state.activeProject.variantes || [])[drag.variantIndex];
+      const placement = variant?.placements?.find((p) => p && p.id === drag.id);
+      if (!variant || !placement) return false;
+      const snapped = _appComputeSnapPosition(
+        plan,
+        variant,
+        drag.id,
+        drag.startX + dx,
+        drag.startY + dy,
+        state.variantsView.snap
+      );
+      if (snapped.x !== placement.x || snapped.y !== placement.y || !drag.moved) {
+        placement.x = snapped.x;
+        placement.y = snapped.y;
+        drag.moved = true;
+        _renderTargeted(['variantStage', 'variantValidation', 'variantInspector', 'variantFooter', 'variantTabs']);
+      }
+      return true;
+    }
+
+    if (drag.kind === 'gauge') {
+      const nextX = _appClampInt(drag.startX + dx, -100, plan.piece.largeur + 100, drag.startX);
+      const nextY = _appClampInt(drag.startY + dy, -100, plan.piece.profondeur + 100, drag.startY);
+      if (nextX !== state.variantsView.gauge.x || nextY !== state.variantsView.gauge.y || !drag.moved) {
+        state.variantsView.gauge.x = nextX;
+        state.variantsView.gauge.y = nextY;
+        drag.moved = true;
+        _renderTargeted(['variantStage', 'variantFooter']);
+      }
+      return true;
+    }
 
     if (drag.kind === 'fixe') {
       const item = plan.fixes.find((f) => f.id === drag.id);
@@ -1967,10 +2893,40 @@ export function initApp(rootEl, adapters = {}) {
   function endDrag() {
     const drag = state.dragging;
     state.dragging = null;
-    if (drag && drag.moved) {
+    if (!drag) return false;
+
+    if (drag.kind === 'meuble') {
+      const variant = (state.activeProject.variantes || [])[drag.variantIndex];
+      const actuallyChanged = Boolean(
+        drag.moved
+        && variant
+        && JSON.stringify(variant.placements) !== JSON.stringify(drag.initialPlacements)
+      );
+      if (actuallyChanged) {
+        _pushUndoSnapshot(state.activeProject.id, drag.variantIndex, drag.initialPlacements);
+        _saveActiveProject([
+          'variantTabs',
+          'variantToolbar',
+          'variantStage',
+          'variantValidation',
+          'variantInspector',
+          'variantFooter',
+          'printHeader',
+        ]);
+      } else if (drag.moved) {
+        _renderTargeted(['variantStage', 'variantFooter']);
+      }
+      return actuallyChanged;
+    }
+
+    if (drag.kind === 'gauge') {
+      return Boolean(drag.moved);
+    }
+
+    if (drag.moved) {
       _saveActiveProject(['sidebar', 'svg', 'footer', 'metrics', 'slots']);
     }
-    return Boolean(drag?.moved);
+    return Boolean(drag.moved);
   }
 
   function _buildCleanExportBaseSvg() {
@@ -2010,37 +2966,439 @@ export function initApp(rootEl, adapters = {}) {
     }
   }
 
+  function _getActiveVariantIndex() {
+    const list = state.activeProject.variantes || [];
+    if (list.length === 0) return 0;
+    const idx = Number.isInteger(state.activeProject.active_variant_index)
+      ? state.activeProject.active_variant_index
+      : 0;
+    return Math.max(0, Math.min(idx, list.length - 1));
+  }
+
+  function _getActiveVariant() {
+    const list = state.activeProject.variantes || [];
+    if (list.length === 0) return null;
+    return list[_getActiveVariantIndex()] || null;
+  }
+
+  function setAiOptions(patch = {}, opts = {}) {
+    if (patch.nbVariantes !== undefined) {
+      state.aiExport.nbVariantes = _appClampInt(patch.nbVariantes, 1, 6, state.aiExport.nbVariantes);
+    }
+    if (patch.userInstruction !== undefined) {
+      state.aiExport.userInstruction = String(patch.userInstruction ?? '');
+    }
+    if (patch.rawResponse !== undefined) {
+      state.aiExport.rawResponse = String(patch.rawResponse ?? '');
+    }
+    if (opts.preserveInputs) {
+      if (patch.nbVariantes !== undefined || patch.userInstruction !== undefined) {
+        _renderTargeted(['aiPrompt']);
+      }
+    } else {
+      _renderTargeted(['slots']);
+    }
+    return _appClone(state.aiExport);
+  }
+
+  function getInitialPrompt() {
+    return buildInitialPrompt(state.activeProject.plan, {
+      nbVariantes: state.aiExport.nbVariantes,
+      userInstruction: state.aiExport.userInstruction,
+    });
+  }
+
+  async function copyInitialPrompt() {
+    const promptText = getInitialPrompt();
+    try {
+      await resolved.clipboard.writeText(promptText);
+      _setFeedback('success', 'Paquet IA copié dans le presse-papiers.');
+      _renderTargeted(['feedback']);
+      return { ok: true, prompt: promptText };
+    } catch (err) {
+      const msg = err?.message || 'Impossible de copier le paquet IA dans le presse-papiers.';
+      _setFeedback('error', msg);
+      _renderTargeted(['feedback']);
+      return { ok: false, error: msg };
+    }
+  }
+
+  function importAiResponse(rawText = state.aiExport.rawResponse) {
+    state.aiExport.rawResponse = String(rawText ?? '');
+    const res = parseAiResponse(state.aiExport.rawResponse, state.activeProject.plan.meubles);
+    state.aiExport.lastImportResult = res;
+
+    if (!res.ok) {
+      _setFeedback('error', res.errors[0] || "Échec de l'import de la réponse IA.");
+      _renderTargeted(['aiImportStatus', 'feedback', 'slots']);
+      return _appClone(res);
+    }
+
+    state.activeProject.variantes = _appClone(res.variants);
+    state.activeProject.active_variant_index = 0;
+    state.variantsView.selectedFurnitureId = null;
+    state.variantsView.highlightedIssueIndex = null;
+    _clearProjectHistory(state.activeProject.id);
+    _ensureProjectSnapshots(state.activeProject, true);
+
+    const warnSuffix = res.warnings.length > 0 ? ` (${res.warnings.length} avertissement(s))` : '';
+    _setFeedback('success', `${res.variants.length} variante(s) IA importée(s)${warnSuffix}.`);
+    _saveActiveProject(['nav', 'slots', 'feedback']);
+    return _appClone(res);
+  }
+
+  function _commitVariantMutation(targets = [
+    'variantTabs',
+    'variantToolbar',
+    'variantStage',
+    'variantValidation',
+    'variantInspector',
+    'variantFooter',
+    'printHeader',
+  ]) {
+    _saveActiveProject(targets);
+  }
+
+  function selectVariantFurniture(furnitureId) {
+    const next = furnitureId ? String(furnitureId) : null;
+    const changed = state.variantsView.selectedFurnitureId !== next;
+    state.variantsView.selectedFurnitureId = next;
+    if (changed) {
+      _renderTargeted(['variantStage', 'variantInspector', 'variantFooter']);
+    }
+    return state.variantsView.selectedFurnitureId;
+  }
+
+  function setSnapOptions(patch = {}) {
+    if (patch.enabled !== undefined) {
+      state.variantsView.snap.enabled = Boolean(patch.enabled);
+    }
+    if (patch.gridStep !== undefined) {
+      const step = Number(patch.gridStep);
+      state.variantsView.snap.gridStep = step === 1 ? 1 : 5;
+    }
+    _renderTargeted(['variantToolbar']);
+    return _appClone(state.variantsView.snap);
+  }
+
+  function moveVariantFurniture(furnitureId, x, y, opts = {}) {
+    const variant = _getActiveVariant();
+    const vIdx = _getActiveVariantIndex();
+    if (!variant || !Array.isArray(variant.placements)) {
+      return { ok: false, error: 'Aucune variante active.' };
+    }
+    const placement = variant.placements.find((p) => p && p.id === furnitureId);
+    if (!placement) {
+      return { ok: false, error: `Meuble non placé : ${furnitureId}` };
+    }
+    const rawX = Number(x);
+    const rawY = Number(y);
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
+      return { ok: false, error: 'Coordonnées invalides.' };
+    }
+    const coords = opts.snap
+      ? _appComputeSnapPosition(state.activeProject.plan, variant, furnitureId, rawX, rawY, state.variantsView.snap)
+      : { x: Math.round(rawX), y: Math.round(rawY) };
+
+    if (coords.x === placement.x && coords.y === placement.y) {
+      return { ok: true, changed: false, placement: _appClone(placement) };
+    }
+    if (opts.recordHistory !== false) {
+      _pushUndoSnapshot(state.activeProject.id, vIdx, variant.placements);
+    }
+    placement.x = coords.x;
+    placement.y = coords.y;
+    const targets = opts.preserveInspector
+      ? ['variantTabs', 'variantToolbar', 'variantStage', 'variantValidation', 'variantFooter', 'printHeader']
+      : ['variantTabs', 'variantToolbar', 'variantStage', 'variantValidation', 'variantInspector', 'variantFooter', 'printHeader'];
+    _commitVariantMutation(targets);
+    return { ok: true, changed: true, placement: _appClone(placement) };
+  }
+
+  function nudgeSelectedFurniture(dx, dy) {
+    const id = state.variantsView.selectedFurnitureId;
+    if (!id) return { ok: false, error: 'Aucun meuble sélectionné.' };
+    const variant = _getActiveVariant();
+    const placement = variant?.placements?.find((p) => p && p.id === id);
+    if (!placement) return { ok: false, error: `Meuble non placé : ${id}` };
+    return moveVariantFurniture(id, placement.x + dx, placement.y + dy, { snap: false, recordHistory: true });
+  }
+
+  function rotateVariantFurniture(furnitureId = state.variantsView.selectedFurnitureId, opts = {}) {
+    if (!furnitureId) return { ok: false, error: 'Aucun meuble sélectionné.' };
+    const variant = _getActiveVariant();
+    const vIdx = _getActiveVariantIndex();
+    if (!variant || !Array.isArray(variant.placements)) {
+      return { ok: false, error: 'Aucune variante active.' };
+    }
+    const placement = variant.placements.find((p) => p && p.id === furnitureId);
+    const meuble = (state.activeProject.plan.meubles || []).find((m) => m && m.id === furnitureId);
+    if (!placement || !meuble) {
+      return { ok: false, error: `Meuble introuvable : ${furnitureId}` };
+    }
+
+    const currentRot = _appValidRotations.includes(placement.rotation) ? placement.rotation : 0;
+    let nextRot = currentRot;
+    if (opts.rotation !== undefined) {
+      const candidate = Number(opts.rotation);
+      nextRot = _appValidRotations.includes(candidate) ? candidate : currentRot;
+    } else if (opts.force) {
+      nextRot = (currentRot + 90) % 360;
+    } else {
+      const allowed = Array.isArray(meuble.rotations) && meuble.rotations.length > 0
+        ? meuble.rotations
+        : _appValidRotations;
+      const startIdx = _appValidRotations.indexOf(currentRot);
+      for (let step = 1; step <= 4; step += 1) {
+        const cand = _appValidRotations[(startIdx + step) % 4];
+        if (allowed.includes(cand)) {
+          nextRot = cand;
+          break;
+        }
+      }
+      if (nextRot === currentRot && allowed.length <= 1) {
+        _setFeedback('info', `Seule la rotation ${currentRot}° est autorisée pour « ${meuble.nom || meuble.id} » (Shift+R pour forcer).`);
+        _renderTargeted(['feedback']);
+        return { ok: true, changed: false, placement: _appClone(placement) };
+      }
+    }
+
+    const nextFace = CANONICAL_FACE_AVANT[nextRot] || placement.face_avant || 'sud';
+    if (placement.rotation === nextRot && placement.face_avant === nextFace) {
+      return { ok: true, changed: false, placement: _appClone(placement) };
+    }
+
+    _pushUndoSnapshot(state.activeProject.id, vIdx, variant.placements);
+    placement.rotation = nextRot;
+    placement.face_avant = nextFace;
+    _commitVariantMutation();
+    return { ok: true, changed: true, placement: _appClone(placement) };
+  }
+
+  function updateVariantPlacement(furnitureId, patch = {}, opts = {}) {
+    const variant = _getActiveVariant();
+    const vIdx = _getActiveVariantIndex();
+    if (!variant || !Array.isArray(variant.placements)) {
+      return { ok: false, error: 'Aucune variante active.' };
+    }
+    const placement = variant.placements.find((p) => p && p.id === furnitureId);
+    if (!placement) {
+      return { ok: false, error: `Meuble non placé : ${furnitureId}` };
+    }
+
+    const nextX = patch.x !== undefined && Number.isFinite(Number(patch.x))
+      ? Math.round(Number(patch.x))
+      : placement.x;
+    const nextY = patch.y !== undefined && Number.isFinite(Number(patch.y))
+      ? Math.round(Number(patch.y))
+      : placement.y;
+    let nextRot = placement.rotation;
+    let nextFace = placement.face_avant;
+    if (patch.rotation !== undefined) {
+      const r = Number(patch.rotation);
+      if (_appValidRotations.includes(r)) {
+        nextRot = r;
+        nextFace = CANONICAL_FACE_AVANT[r];
+      }
+    }
+    if (patch.face_avant !== undefined) {
+      nextFace = String(patch.face_avant);
+    }
+
+    if (
+      nextX === placement.x
+      && nextY === placement.y
+      && nextRot === placement.rotation
+      && nextFace === placement.face_avant
+    ) {
+      return { ok: true, changed: false, placement: _appClone(placement) };
+    }
+
+    if (opts.recordHistory !== false) {
+      _pushUndoSnapshot(state.activeProject.id, vIdx, variant.placements);
+    }
+    placement.x = nextX;
+    placement.y = nextY;
+    placement.rotation = nextRot;
+    placement.face_avant = nextFace;
+
+    const targets = opts.preserveInspector
+      ? ['variantTabs', 'variantToolbar', 'variantStage', 'variantValidation', 'variantFooter', 'printHeader']
+      : ['variantTabs', 'variantToolbar', 'variantStage', 'variantValidation', 'variantInspector', 'variantFooter', 'printHeader'];
+    _commitVariantMutation(targets);
+    return { ok: true, changed: true, placement: _appClone(placement) };
+  }
+
+  function resetFurnitureToSnapshot(furnitureId = state.variantsView.selectedFurnitureId, variantIndex = _getActiveVariantIndex()) {
+    const variants = state.activeProject.variantes || [];
+    if (!furnitureId || variantIndex < 0 || variantIndex >= variants.length) {
+      return { ok: false, error: 'Meuble ou variante introuvable.' };
+    }
+    _ensureProjectSnapshots(state.activeProject);
+    const snap = _snapshotStore[state.activeProject.id]?.[variantIndex];
+    const snapPlacement = Array.isArray(snap) ? snap.find((p) => p && p.id === furnitureId) : null;
+    if (!snapPlacement) {
+      return { ok: false, error: "Aucun snapshot initial pour ce meuble." };
+    }
+    const variant = variants[variantIndex];
+    const idx = (variant.placements || []).findIndex((p) => p && p.id === furnitureId);
+    if (idx < 0) return { ok: false, error: `Meuble non placé : ${furnitureId}` };
+    if (JSON.stringify(variant.placements[idx]) === JSON.stringify(snapPlacement)) {
+      _setFeedback('info', 'Ce meuble est déjà à sa position d’import IA.');
+      _renderTargeted(['feedback']);
+      return { ok: true, changed: false };
+    }
+    _pushUndoSnapshot(state.activeProject.id, variantIndex, variant.placements);
+    variant.placements[idx] = _appClone(snapPlacement);
+    _commitVariantMutation();
+    return { ok: true, changed: true, placement: _appClone(variant.placements[idx]) };
+  }
+
+  function undoVariant(variantIndex = _getActiveVariantIndex()) {
+    const variants = state.activeProject.variantes || [];
+    const variant = variants[variantIndex];
+    if (!variant) return { ok: false, error: 'Aucune variante active.' };
+    const hist = _getVariantHistory(state.activeProject.id, variantIndex);
+    if (hist.undo.length === 0) {
+      return { ok: false, error: 'Rien à annuler.' };
+    }
+    const prev = hist.undo.pop();
+    hist.redo.push(_appClone(variant.placements));
+    if (hist.redo.length > _appMaxUndoSteps) {
+      hist.redo.splice(0, hist.redo.length - _appMaxUndoSteps);
+    }
+    variant.placements = _appClone(prev);
+    state.variantsView.highlightedIssueIndex = null;
+    _commitVariantMutation();
+    return { ok: true };
+  }
+
+  function redoVariant(variantIndex = _getActiveVariantIndex()) {
+    const variants = state.activeProject.variantes || [];
+    const variant = variants[variantIndex];
+    if (!variant) return { ok: false, error: 'Aucune variante active.' };
+    const hist = _getVariantHistory(state.activeProject.id, variantIndex);
+    if (hist.redo.length === 0) {
+      return { ok: false, error: 'Rien à rétablir.' };
+    }
+    const next = hist.redo.pop();
+    hist.undo.push(_appClone(variant.placements));
+    if (hist.undo.length > _appMaxUndoSteps) {
+      hist.undo.splice(0, hist.undo.length - _appMaxUndoSteps);
+    }
+    variant.placements = _appClone(next);
+    state.variantsView.highlightedIssueIndex = null;
+    _commitVariantMutation();
+    return { ok: true };
+  }
+
+  function resetVariantToSnapshot(variantIndex = _getActiveVariantIndex()) {
+    const variants = state.activeProject.variantes || [];
+    if (variantIndex < 0 || variantIndex >= variants.length) {
+      return { ok: false, error: 'Variante introuvable.' };
+    }
+    _ensureProjectSnapshots(state.activeProject);
+    const snap = _snapshotStore[state.activeProject.id]?.[variantIndex];
+    if (!Array.isArray(snap)) {
+      return { ok: false, error: "Aucun snapshot d'import IA disponible pour cette variante." };
+    }
+    const variant = variants[variantIndex];
+    if (JSON.stringify(variant.placements) === JSON.stringify(snap)) {
+      _setFeedback('info', "La variante correspond déjà à l'import IA.");
+      _renderTargeted(['feedback']);
+      return { ok: true, changed: false };
+    }
+    _pushUndoSnapshot(state.activeProject.id, variantIndex, variant.placements);
+    variant.placements = _appClone(snap);
+    state.variantsView.highlightedIssueIndex = null;
+    _setFeedback('info', `Variante « ${variant.nom || `Variante ${variantIndex + 1}`} » réinitialisée à l'import IA.`);
+    _saveActiveProject([
+      'variantTabs',
+      'variantToolbar',
+      'variantStage',
+      'variantValidation',
+      'variantInspector',
+      'variantFooter',
+      'printHeader',
+      'feedback',
+    ]);
+    return { ok: true, changed: true };
+  }
+
+  function getVariantValidation(variantIndex = _getActiveVariantIndex()) {
+    const variants = state.activeProject.variantes || [];
+    const variant = variants[variantIndex];
+    if (!variant) return null;
+    return validateVariant(state.activeProject.plan, variant);
+  }
+
+  function getRenderedVariantSvg(variantIndex = _getActiveVariantIndex()) {
+    const variants = state.activeProject.variantes || [];
+    const idx = Math.max(0, Math.min(variantIndex, Math.max(0, variants.length - 1)));
+    const variant = variants[idx];
+    if (!variant) return _appRenderBaseSvg(state);
+    const activeIdx = _getActiveVariantIndex();
+    if (idx === activeIdx) {
+      return _appRenderVariantSvg(state);
+    }
+    const report = validateVariant(state.activeProject.plan, variant);
+    return renderPlanSvg(state.activeProject.plan, {
+      variant,
+      validationReport: report,
+      layers: { ...state.layers, gauge: false },
+    });
+  }
+
+  function getRenderedComparisonSvg() {
+    return _appRenderComparisonSvg(state);
+  }
+
+  function selectVariant(variantIndex) {
+    const variants = state.activeProject.variantes || [];
+    if (variants.length === 0) return -1;
+    const idx = _appClampInt(variantIndex, 0, variants.length - 1, 0);
+    state.activeProject.active_variant_index = idx;
+    state.variantsView.highlightedIssueIndex = null;
+    state.variantsView.selectedFurnitureId = null;
+    _saveActiveProject(['slots', 'printHeader']);
+    return idx;
+  }
+
+  function setVariantDisplayMode(mode) {
+    if (mode !== 'tabs' && mode !== 'comparison') {
+      return state.variantsView.displayMode;
+    }
+    state.variantsView.displayMode = mode;
+    _renderTargeted(['slots', 'printHeader']);
+    return state.variantsView.displayMode;
+  }
+
+  function highlightIssue(issueIndex) {
+    if (issueIndex === null || issueIndex === undefined) {
+      state.variantsView.highlightedIssueIndex = null;
+    } else {
+      const idx = Number(issueIndex);
+      if (!Number.isInteger(idx) || idx < 0) {
+        state.variantsView.highlightedIssueIndex = null;
+      } else {
+        state.variantsView.highlightedIssueIndex =
+          state.variantsView.highlightedIssueIndex === idx ? null : idx;
+        if (state.variantsView.highlightedIssueIndex !== null) {
+          const report = getVariantValidation();
+          const issue = report?.issues?.[idx];
+          if (issue?.furnitureId && (state.activeProject.plan.meubles || []).some((m) => m.id === issue.furnitureId)) {
+            state.variantsView.selectedFurnitureId = issue.furnitureId;
+          }
+        }
+      }
+    }
+    _renderTargeted(['variantStage', 'variantValidation', 'variantInspector', 'variantFooter']);
+    return state.variantsView.highlightedIssueIndex;
+  }
+
   let _activeDomDragStop = null;
 
-  function _onPointerDown(event) {
-    if (event.button !== undefined && event.button !== 0) return;
-    const stageEl = event.target?.closest?.('[data-svg-stage="base"]');
-    if (!stageEl) return;
-
-    const svgEl = stageEl.querySelector?.('svg')
-      || event.target?.closest?.('svg')
-      || rootEl.querySelector?.('[data-svg-stage="base"] svg');
-    const entityEl = event.target?.closest?.('[data-entity-kind][data-entity-id]');
-    if (!entityEl) {
-      selectEntity(null);
-      return;
-    }
-
-    const kind = entityEl.dataset.entityKind;
-    const id = entityEl.dataset.entityId;
-    if (
-      kind !== 'fixe'
-      && kind !== 'semi_fixe'
-      && kind !== 'zone_interdite'
-      && kind !== 'zone_interdite_resize'
-    ) {
-      return;
-    }
-
-    event.preventDefault?.();
-    const startPt = _appClientToSvgPoint(svgEl, event.clientX, event.clientY) || { x: 0, y: 0 };
-    startDrag(kind, id, startPt);
-
+  function _attachDragListeners(stageSelector, onMovePt, onFinish) {
     const dragHost = (typeof window !== 'undefined' && typeof window.addEventListener === 'function')
       ? window
       : (typeof document !== 'undefined' && typeof document.addEventListener === 'function')
@@ -2050,9 +3408,9 @@ export function initApp(rootEl, adapters = {}) {
     if (!dragHost || typeof dragHost.addEventListener !== 'function') return;
 
     const handleMove = (moveEvt) => {
-      const curSvg = rootEl.querySelector?.('[data-svg-stage="base"] svg') || svgEl;
+      const curSvg = rootEl.querySelector?.(`${stageSelector} svg`);
       const pt = _appClientToSvgPoint(curSvg, moveEvt.clientX, moveEvt.clientY);
-      if (pt) moveDrag(pt);
+      if (pt) onMovePt(pt);
     };
 
     const cleanup = () => {
@@ -2064,7 +3422,7 @@ export function initApp(rootEl, adapters = {}) {
 
     const handleUp = () => {
       cleanup();
-      endDrag();
+      onFinish();
     };
 
     if (_activeDomDragStop) _activeDomDragStop();
@@ -2074,9 +3432,347 @@ export function initApp(rootEl, adapters = {}) {
     dragHost.addEventListener('pointercancel', handleUp);
   }
 
+  function _onPointerDown(event) {
+    if (event.button !== undefined && event.button !== 0) return;
+
+    const baseStageEl = event.target?.closest?.('[data-svg-stage="base"]');
+    if (baseStageEl) {
+      const svgEl = baseStageEl.querySelector?.('svg')
+        || event.target?.closest?.('svg')
+        || rootEl.querySelector?.('[data-svg-stage="base"] svg');
+      const entityEl = event.target?.closest?.('[data-entity-kind][data-entity-id]');
+      if (!entityEl) {
+        selectEntity(null);
+        return;
+      }
+
+      const kind = entityEl.dataset.entityKind;
+      const id = entityEl.dataset.entityId;
+      if (
+        kind !== 'fixe'
+        && kind !== 'semi_fixe'
+        && kind !== 'zone_interdite'
+        && kind !== 'zone_interdite_resize'
+      ) {
+        return;
+      }
+
+      event.preventDefault?.();
+      const startPt = _appClientToSvgPoint(svgEl, event.clientX, event.clientY) || { x: 0, y: 0 };
+      startDrag(kind, id, startPt);
+      _attachDragListeners(
+        '[data-svg-stage="base"]',
+        (pt) => moveDrag(pt),
+        () => endDrag()
+      );
+      return;
+    }
+
+    const varStageEl = event.target?.closest?.('[data-svg-stage="variants"]');
+    if (varStageEl) {
+      const svgEl = varStageEl.querySelector?.('svg')
+        || event.target?.closest?.('svg')
+        || rootEl.querySelector?.('[data-svg-stage="variants"] svg');
+
+      if (state.variantsView.rulerActive) {
+        event.preventDefault?.();
+        const startPt = _appClientToSvgPoint(svgEl, event.clientX, event.clientY) || { x: 0, y: 0 };
+        const rx1 = Math.round(startPt.x);
+        const ry1 = Math.round(startPt.y);
+        state.variantsView.ruler = { x1: rx1, y1: ry1, x2: rx1, y2: ry1 };
+        _renderTargeted(['variantStage', 'variantToolbar', 'variantFooter']);
+        _attachDragListeners(
+          '[data-svg-stage="variants"]',
+          (pt) => {
+            if (state.variantsView.ruler) {
+              state.variantsView.ruler.x2 = Math.round(pt.x);
+              state.variantsView.ruler.y2 = Math.round(pt.y);
+              _renderTargeted(['variantStage', 'variantFooter']);
+            }
+          },
+          () => {
+            _renderTargeted(['variantStage', 'variantToolbar', 'variantFooter']);
+          }
+        );
+        return;
+      }
+
+      const entityEl = event.target?.closest?.('[data-entity-kind]');
+      if (!entityEl) {
+        selectVariantFurniture(null);
+        return;
+      }
+
+      const kind = entityEl.dataset.entityKind;
+      if (kind === 'gauge') {
+        event.preventDefault?.();
+        const startPt = _appClientToSvgPoint(svgEl, event.clientX, event.clientY) || { x: 0, y: 0 };
+        startDrag('gauge', 'gauge', startPt);
+        _attachDragListeners(
+          '[data-svg-stage="variants"]',
+          (pt) => moveDrag(pt),
+          () => endDrag()
+        );
+        return;
+      }
+
+      if (kind === 'meuble' && entityEl.dataset.entityId) {
+        event.preventDefault?.();
+        const startPt = _appClientToSvgPoint(svgEl, event.clientX, event.clientY) || { x: 0, y: 0 };
+        startDrag('meuble', entityEl.dataset.entityId, startPt);
+        _attachDragListeners(
+          '[data-svg-stage="variants"]',
+          (pt) => moveDrag(pt),
+          () => endDrag()
+        );
+      }
+    }
+  }
+
+  function _onKeyDown(event) {
+    if (!event) return;
+    if (_appHandledKeyEvents) {
+      if (_appHandledKeyEvents.has(event)) return;
+      _appHandledKeyEvents.add(event);
+    }
+
+    if (state.activeView !== 'variants' || state.variantsView.displayMode !== 'tabs') return;
+
+    const target = event.target;
+    const tag = target?.tagName ? String(target.tagName).toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+      return;
+    }
+
+    const key = String(event.key || '');
+    const lower = key.toLowerCase();
+    const hasMod = Boolean(event.ctrlKey || event.metaKey);
+
+    if (hasMod && !event.altKey) {
+      if (lower === 'z' && !event.shiftKey) {
+        event.preventDefault?.();
+        undoVariant();
+        return;
+      }
+      if (lower === 'y' || (lower === 'z' && event.shiftKey)) {
+        event.preventDefault?.();
+        redoVariant();
+        return;
+      }
+    }
+
+    if (hasMod || event.altKey) return;
+    if (!state.variantsView.selectedFurnitureId) return;
+
+    const step = event.shiftKey ? 5 : 1;
+    if (key === 'ArrowLeft') {
+      event.preventDefault?.();
+      nudgeSelectedFurniture(-step, 0);
+    } else if (key === 'ArrowRight') {
+      event.preventDefault?.();
+      nudgeSelectedFurniture(step, 0);
+    } else if (key === 'ArrowUp') {
+      event.preventDefault?.();
+      nudgeSelectedFurniture(0, -step);
+    } else if (key === 'ArrowDown') {
+      event.preventDefault?.();
+      nudgeSelectedFurniture(0, step);
+    } else if (lower === 'r') {
+      event.preventDefault?.();
+      rotateVariantFurniture(state.variantsView.selectedFurnitureId, { force: Boolean(event.shiftKey) });
+    }
+  }
+
+  function setGaugeOptions(patch = {}) {
+    if (patch.enabled !== undefined) {
+      const en = Boolean(patch.enabled);
+      state.layers.gauge = en;
+      state.variantsView.gauge.enabled = en;
+    }
+    if (patch.diameter !== undefined) {
+      state.variantsView.gauge.diameter = Number(patch.diameter) === 90 ? 90 : 70;
+    }
+    if (patch.x !== undefined && Number.isFinite(Number(patch.x))) {
+      state.variantsView.gauge.x = Math.round(Number(patch.x));
+    }
+    if (patch.y !== undefined && Number.isFinite(Number(patch.y))) {
+      state.variantsView.gauge.y = Math.round(Number(patch.y));
+    }
+    _renderTargeted(['toolbar', 'variantToolbar', 'variantStage', 'variantFooter']);
+    const gaugeState = {
+      ...state.variantsView.gauge,
+      collides: _appDoesGaugeCollide(state.activeProject.plan, _getActiveVariant(), state.variantsView.gauge),
+    };
+    return _appClone(gaugeState);
+  }
+
+  function setRulerActive(enabled) {
+    state.variantsView.rulerActive = Boolean(enabled);
+    _renderTargeted(['variantToolbar', 'variantStage', 'variantFooter']);
+    return state.variantsView.rulerActive;
+  }
+
+  function clearRuler() {
+    state.variantsView.ruler = null;
+    _renderTargeted(['variantToolbar', 'variantStage', 'variantFooter']);
+    return null;
+  }
+
+  function setRefinementInstruction(text) {
+    state.variantsView.refinementInstruction = String(text ?? '');
+    return state.variantsView.refinementInstruction;
+  }
+
+  function getCorrectionPrompt(variantIndex = _getActiveVariantIndex()) {
+    const variant = (state.activeProject.variantes || [])[variantIndex];
+    if (!variant) return '';
+    const report = validateVariant(state.activeProject.plan, variant);
+    return buildCorrectionPrompt(state.activeProject.plan, variant, report);
+  }
+
+  async function copyCorrectionPrompt(variantIndex = _getActiveVariantIndex()) {
+    const variant = (state.activeProject.variantes || [])[variantIndex];
+    if (!variant) {
+      const errMsg = 'Aucune variante active à corriger.';
+      _setFeedback('error', errMsg);
+      _renderTargeted(['feedback']);
+      return { ok: false, error: errMsg };
+    }
+    const promptText = getCorrectionPrompt(variantIndex);
+    try {
+      await resolved.clipboard.writeText(promptText);
+      _setFeedback('success', 'Relance corrections copiée dans le presse-papiers.');
+      _renderTargeted(['feedback']);
+      return { ok: true, prompt: promptText };
+    } catch (err) {
+      const msg = err?.message || 'Impossible de copier la relance corrections.';
+      _setFeedback('error', msg);
+      _renderTargeted(['feedback']);
+      return { ok: false, error: msg };
+    }
+  }
+
+  function getRefinementPrompt(variantIndex = _getActiveVariantIndex()) {
+    const variant = (state.activeProject.variantes || [])[variantIndex];
+    if (!variant) return '';
+    const report = validateVariant(state.activeProject.plan, variant);
+    return buildRefinementPrompt(
+      state.activeProject.plan,
+      variant,
+      state.variantsView.refinementInstruction,
+      report
+    );
+  }
+
+  async function copyRefinementPrompt(variantIndex = _getActiveVariantIndex()) {
+    const variant = (state.activeProject.variantes || [])[variantIndex];
+    if (!variant) {
+      const errMsg = 'Aucune variante active à affiner.';
+      _setFeedback('error', errMsg);
+      _renderTargeted(['feedback']);
+      return { ok: false, error: errMsg };
+    }
+    const promptText = getRefinementPrompt(variantIndex);
+    try {
+      await resolved.clipboard.writeText(promptText);
+      _setFeedback('success', "Relance d'affinage copiée dans le presse-papiers.");
+      _renderTargeted(['feedback']);
+      return { ok: true, prompt: promptText };
+    } catch (err) {
+      const msg = err?.message || "Impossible de copier la relance d'affinage.";
+      _setFeedback('error', msg);
+      _renderTargeted(['feedback']);
+      return { ok: false, error: msg };
+    }
+  }
+
+  function _buildCleanExportVariantSvg(variantIndex = _getActiveVariantIndex()) {
+    const variants = state.activeProject.variantes || [];
+    const idx = Math.max(0, Math.min(variantIndex, Math.max(0, variants.length - 1)));
+    const variant = variants[idx];
+    if (!variant) return _buildCleanExportBaseSvg();
+    const report = validateVariant(state.activeProject.plan, variant);
+    return renderPlanSvg(state.activeProject.plan, {
+      variant,
+      validationReport: report,
+      layers: {
+        ...state.layers,
+        gauge: false,
+      },
+      selected: null,
+      highlightedIssueIndex: null,
+      gauge: null,
+      ruler: null,
+    });
+  }
+
+  function exportVariantSvg(variantIndex = _getActiveVariantIndex()) {
+    const variant = (state.activeProject.variantes || [])[variantIndex];
+    const svgString = _buildCleanExportVariantSvg(variantIndex);
+    const vSlug = _appSlugify(variant?.nom || `variante-${variantIndex + 1}`);
+    const filename = `roomspec-${_appSlugify(state.activeProject.nom)}-${vSlug}.svg`;
+    resolved.download(filename, svgString, 'image/svg+xml;charset=utf-8');
+    _setFeedback('success', `Variante SVG exportée (${filename}).`);
+    _renderTargeted(['feedback']);
+    return svgString;
+  }
+
+  async function exportVariantPng(variantIndex = _getActiveVariantIndex()) {
+    const variant = (state.activeProject.variantes || [])[variantIndex];
+    const svgString = _buildCleanExportVariantSvg(variantIndex);
+    const vSlug = _appSlugify(variant?.nom || `variante-${variantIndex + 1}`);
+    const filename = `roomspec-${_appSlugify(state.activeProject.nom)}-${vSlug}.png`;
+    try {
+      const blob = await resolved.rasterizeSvg(svgString, 2);
+      resolved.download(filename, blob, 'image/png');
+      _setFeedback('success', `Variante PNG exportée (${filename}).`);
+      _renderTargeted(['feedback']);
+      return blob;
+    } catch (err) {
+      _setFeedback('error', err?.message || 'Erreur lors de la génération du PNG.');
+      _renderTargeted(['feedback']);
+      return null;
+    }
+  }
+
+  function exportComparisonSvg() {
+    const svgString = _appRenderComparisonSvg(state);
+    const filename = `roomspec-${_appSlugify(state.activeProject.nom)}-comparatif.svg`;
+    resolved.download(filename, svgString, 'image/svg+xml;charset=utf-8');
+    _setFeedback('success', `Planche comparative SVG exportée (${filename}).`);
+    _renderTargeted(['feedback']);
+    return svgString;
+  }
+
+  async function exportComparisonPng() {
+    const svgString = _appRenderComparisonSvg(state);
+    const filename = `roomspec-${_appSlugify(state.activeProject.nom)}-comparatif.png`;
+    try {
+      const blob = await resolved.rasterizeSvg(svgString, 2);
+      resolved.download(filename, blob, 'image/png');
+      _setFeedback('success', `Planche comparative PNG exportée (${filename}).`);
+      _renderTargeted(['feedback']);
+      return blob;
+    } catch (err) {
+      _setFeedback('error', err?.message || 'Erreur lors de la génération du PNG.');
+      _renderTargeted(['feedback']);
+      return null;
+    }
+  }
+
   function _onClick(event) {
     const actionEl = event.target?.closest?.('[data-action]');
-    if (!actionEl) return;
+    if (!actionEl) {
+      const compCard = event.target?.closest?.('[data-variant-index]');
+      if (compCard && state.variantsView.displayMode === 'comparison') {
+        const idx = Number(compCard.dataset.variantIndex);
+        if (Number.isInteger(idx)) {
+          state.variantsView.displayMode = 'tabs';
+          selectVariant(idx);
+        }
+      }
+      return;
+    }
     const action = actionEl.dataset.action;
     const id = actionEl.dataset.id;
 
@@ -2117,8 +3813,56 @@ export function initApp(rootEl, adapters = {}) {
       exportBasePlanSvg();
     } else if (action === 'export-base-png') {
       void exportBasePlanPng();
+    } else if (action === 'export-variant-svg') {
+      exportVariantSvg();
+    } else if (action === 'export-variant-png') {
+      void exportVariantPng();
+    } else if (action === 'export-comparison-svg') {
+      exportComparisonSvg();
+    } else if (action === 'export-comparison-png') {
+      void exportComparisonPng();
     } else if (action === 'print-plan') {
       resolved.print();
+    } else if (action === 'copy-initial-prompt') {
+      void copyInitialPrompt();
+    } else if (action === 'copy-correction-prompt') {
+      void copyCorrectionPrompt();
+    } else if (action === 'copy-refinement-prompt') {
+      const ta = rootEl.querySelector?.('[data-variant-field="refinementInstruction"]');
+      if (ta) state.variantsView.refinementInstruction = String(ta.value ?? '');
+      void copyRefinementPrompt();
+    } else if (action === 'import-ai-response') {
+      const ta = rootEl.querySelector?.('[data-ai-field="rawResponse"]');
+      importAiResponse(ta ? ta.value : state.aiExport.rawResponse);
+    } else if (action === 'clear-ai-response') {
+      state.aiExport.rawResponse = '';
+      state.aiExport.lastImportResult = null;
+      _renderTargeted(['slots']);
+    } else if (action === 'select-variant') {
+      selectVariant(Number(actionEl.dataset.variantIndex));
+    } else if (action === 'set-variant-mode') {
+      setVariantDisplayMode(actionEl.dataset.variantMode);
+    } else if (action === 'highlight-issue') {
+      highlightIssue(Number(actionEl.dataset.issueIndex));
+    } else if (action === 'variant-undo') {
+      undoVariant();
+    } else if (action === 'variant-redo') {
+      redoVariant();
+    } else if (action === 'variant-reset-snapshot') {
+      resetVariantToSnapshot();
+    } else if (action === 'variant-reset-furniture') {
+      resetFurnitureToSnapshot(id || state.variantsView.selectedFurnitureId);
+    } else if (action === 'variant-rotate') {
+      rotateVariantFurniture(id || state.variantsView.selectedFurnitureId, { force: false });
+    } else if (action === 'variant-rotate-force') {
+      rotateVariantFurniture(id || state.variantsView.selectedFurnitureId, { force: true });
+    } else if (action === 'set-gauge-diameter') {
+      const dia = Number(actionEl.dataset.diameter) === 90 ? 90 : 70;
+      setGaugeOptions({ enabled: true, diameter: dia });
+    } else if (action === 'toggle-ruler') {
+      setRulerActive(!state.variantsView.rulerActive);
+    } else if (action === 'clear-ruler') {
+      clearRuler();
     } else if (action === 'add-zone') {
       addForbiddenZone();
     } else if (action === 'dup-zone') {
@@ -2153,8 +3897,28 @@ export function initApp(rootEl, adapters = {}) {
 
   function _onInput(event) {
     const el = event.target;
-    if (!el || !el.dataset?.entity) return;
-    _applyFormFieldUpdate(el, false);
+    if (!el) return;
+    if (el.dataset?.aiField) {
+      setAiOptions({ [el.dataset.aiField]: el.value }, { preserveInputs: true });
+      return;
+    }
+    if (el.dataset?.variantField === 'refinementInstruction') {
+      state.variantsView.refinementInstruction = String(el.value ?? '');
+      return;
+    }
+    if (el.dataset?.variantInspector) {
+      const prop = el.dataset.variantInspector;
+      const id = el.dataset.id;
+      if (prop === 'x' || prop === 'y') {
+        const parsed = Number(el.value);
+        if (el.value === '' || !Number.isFinite(parsed)) return;
+        updateVariantPlacement(id, { [prop]: parsed }, { preserveInspector: true });
+      }
+      return;
+    }
+    if (el.dataset?.entity) {
+      _applyFormFieldUpdate(el, false);
+    }
   }
 
   function _onChange(event) {
@@ -2171,6 +3935,25 @@ export function initApp(rootEl, adapters = {}) {
       });
     } else if (el.dataset?.layerToggle) {
       setLayer(el.dataset.layerToggle, Boolean(el.checked));
+    } else if (el.dataset?.snapToggle === 'enabled') {
+      setSnapOptions({ enabled: Boolean(el.checked) });
+    } else if (el.dataset?.snapGrid !== undefined) {
+      setSnapOptions({ gridStep: Number(el.value) });
+    } else if (el.dataset?.aiField) {
+      setAiOptions({ [el.dataset.aiField]: el.value }, { preserveInputs: true });
+    } else if (el.dataset?.variantField === 'refinementInstruction') {
+      state.variantsView.refinementInstruction = String(el.value ?? '');
+    } else if (el.dataset?.variantInspector) {
+      const prop = el.dataset.variantInspector;
+      const id = el.dataset.id;
+      if (prop === 'rotation') {
+        updateVariantPlacement(id, { rotation: Number(el.value) });
+      } else if (prop === 'x' || prop === 'y') {
+        const parsed = Number(el.value);
+        if (Number.isFinite(parsed)) {
+          updateVariantPlacement(id, { [prop]: parsed });
+        }
+      }
     } else if (el.dataset?.entity) {
       _applyFormFieldUpdate(el, true);
     }
@@ -2198,21 +3981,32 @@ export function initApp(rootEl, adapters = {}) {
     rootEl.addEventListener('change', _onChange);
     rootEl.addEventListener('submit', _onSubmit);
     rootEl.addEventListener('pointerdown', _onPointerDown);
+    rootEl.addEventListener('keydown', _onKeyDown);
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', _onKeyDown);
   }
 
   function destroy() {
     if (_activeDomDragStop) _activeDomDragStop();
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('keydown', _onKeyDown);
+    }
     if (_hasRichDom(rootEl) && typeof rootEl.removeEventListener === 'function') {
       rootEl.removeEventListener('click', _onClick);
       rootEl.removeEventListener('input', _onInput);
       rootEl.removeEventListener('change', _onChange);
       rootEl.removeEventListener('submit', _onSubmit);
       rootEl.removeEventListener('pointerdown', _onPointerDown);
+      rootEl.removeEventListener('keydown', _onKeyDown);
     }
   }
 
   return {
     getState() {
+      const activeIdx = _getActiveVariantIndex();
+      const hist = _getVariantHistory(state.activeProject.id, activeIdx);
+      const activeVar = (state.activeProject.variantes || [])[activeIdx] || null;
       return _appClone({
         activeProjectId: state.activeProject.id,
         projects: state.catalog.projects,
@@ -2222,6 +4016,17 @@ export function initApp(rootEl, adapters = {}) {
         selected: state.selected,
         feedback: state.feedback,
         dragging: state.dragging,
+        aiExport: state.aiExport,
+        variantsView: {
+          ...state.variantsView,
+          activeVariantIndex: activeIdx,
+          canUndo: hist.undo.length > 0,
+          canRedo: hist.redo.length > 0,
+          gauge: {
+            ...state.variantsView.gauge,
+            collides: _appDoesGaugeCollide(state.activeProject.plan, activeVar, state.variantsView.gauge),
+          },
+        },
       });
     },
     getRenderedSvg() {
@@ -2260,6 +4065,38 @@ export function initApp(rootEl, adapters = {}) {
     endDrag,
     exportBasePlanSvg,
     exportBasePlanPng,
+    setAiOptions,
+    getInitialPrompt,
+    copyInitialPrompt,
+    importAiResponse,
+    getVariantValidation,
+    getRenderedVariantSvg,
+    getRenderedComparisonSvg,
+    selectVariant,
+    setVariantDisplayMode,
+    highlightIssue,
+    selectVariantFurniture,
+    setSnapOptions,
+    moveVariantFurniture,
+    nudgeSelectedFurniture,
+    rotateVariantFurniture,
+    updateVariantPlacement,
+    resetFurnitureToSnapshot,
+    resetVariantToSnapshot,
+    undoVariant,
+    redoVariant,
+    setGaugeOptions,
+    setRulerActive,
+    clearRuler,
+    setRefinementInstruction,
+    getCorrectionPrompt,
+    copyCorrectionPrompt,
+    getRefinementPrompt,
+    copyRefinementPrompt,
+    exportVariantSvg,
+    exportVariantPng,
+    exportComparisonSvg,
+    exportComparisonPng,
     destroy,
   };
 }

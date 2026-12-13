@@ -572,5 +572,578 @@ test('initApp wires DOM pointer drag coordinate transform, form input preservati
   assert.ok(lsMap.has('roomspec:v1'));
 });
 
+test('initApp AI view generates live prompt with nbVariantes & free instruction, copies AI packet, exports empty plan, and imports fenced AI responses with errors/warnings and initial snapshot', async () => {
+  const rootEl = { innerHTML: '' };
+  const harness = createTestAdapters();
+  const app = initApp(rootEl, harness.adapters);
 
+  app.setView('ai');
+  assert.equal(app.getState().activeView, 'ai');
+  assert.match(rootEl.innerHTML, /Copier le paquet IA/);
+  assert.match(rootEl.innerHTML, /data-ai-field="nbVariantes"/);
+  assert.match(rootEl.innerHTML, /data-ai-field="userInstruction"/);
+  assert.match(rootEl.innerHTML, /data-ai-field="rawResponse"/);
+  assert.match(rootEl.innerHTML, /data-action="export-base-svg"/);
+  assert.match(rootEl.innerHTML, /data-action="export-base-png"/);
+
+  // Update nbVariantes and free instruction -> prompt preview updates live
+  app.setAiOptions({ nbVariantes: 2, userInstruction: 'Priorité télétravail près de la fenêtre' });
+  const prompt = app.getInitialPrompt();
+  assert.match(prompt, /\b2\s+variantes?\b/i);
+  assert.ok(prompt.includes('Priorité télétravail près de la fenêtre'));
+  assert.ok(rootEl.innerHTML.includes('Priorité télétravail près de la fenêtre'));
+
+  // Copy AI packet to clipboard
+  const copyRes = await app.copyInitialPrompt();
+  assert.equal(copyRes.ok, true);
+  assert.equal(harness.clipboardWrites.length, 1);
+  assert.equal(harness.clipboardWrites[0], prompt);
+  assert.match(app.getState().feedback.message, /paquet ia/i);
+
+  // Reject truncated AI JSON without clobbering existing sample variants
+  const beforeCount = app.getState().project.variantes.length;
+  const badRes = app.importAiResponse('```json\n{"variantes":[{"nom":"Tronc"');
+  assert.equal(badRes.ok, false);
+  assert.ok(badRes.errors.length >= 1);
+  assert.match(badRes.errors[0], /tronqu/i);
+  assert.equal(app.getState().project.variantes.length, beforeCount);
+  assert.match(rootEl.innerHTML, /tronqu/i);
+
+  // Import valid Markdown-fenced AI response with trailing comma warning
+  const sample = app.getState().project;
+  const validFenced = [
+    'Voici deux propositions :',
+    '```json',
+    JSON.stringify({
+      variantes: [
+        {
+          nom: 'Variante IA 1 — Bureau est',
+          placements: sample.variantes[0].placements,
+          points_forts: ['Passage fluide'],
+          compromis: ['Aucun'],
+        },
+        {
+          nom: 'Variante IA 2 — Salon centré',
+          placements: sample.variantes[1].placements,
+          points_forts: ['Vue ouverte'],
+          compromis: ['Fauteuil proche porte'],
+        },
+      ],
+    }, null, 2).replace(/"Aucun"\s+\]/, '"Aucun",\n      ]'),
+    '```',
+  ].join('\n');
+
+  const importRes = app.importAiResponse(validFenced);
+  assert.equal(importRes.ok, true);
+  assert.equal(importRes.variants.length, 2);
+  assert.ok(importRes.warnings.some((w) => /virgule finale/i.test(w)));
+  assert.equal(app.getState().project.variantes.length, 2);
+  assert.equal(app.getState().project.variantes[0].nom, 'Variante IA 1 — Bureau est');
+  assert.equal(app.getState().project.active_variant_index, 0);
+  assert.match(rootEl.innerHTML, /Variante IA 1 — Bureau est/);
+  assert.match(rootEl.innerHTML, /virgule finale/i);
+
+  // Snapshot preserved: modifying imported variant then resetting restores exact AI import
+  const originalX = app.getState().project.variantes[0].placements.find((p) => p.id === 'canape').x;
+  app.moveVariantFurniture('canape', originalX + 25, 10, { snap: false });
+  assert.equal(app.getState().project.variantes[0].placements.find((p) => p.id === 'canape').x, originalX + 25);
+  app.resetVariantToSnapshot(0);
+  assert.equal(app.getState().project.variantes[0].placements.find((p) => p.id === 'canape').x, originalX);
+
+  app.destroy();
+});
+
+test('initApp Variants view switches tabs vs comparison board, displays validation scoreBreakdown/metrics/points_forts/compromis, and highlights clicked issues', () => {
+  const rootEl = { innerHTML: '' };
+  const harness = createTestAdapters();
+  const app = initApp(rootEl, harness.adapters);
+
+  app.setView('variants');
+  assert.equal(app.getState().activeView, 'variants');
+  assert.equal(app.getState().variantsView.displayMode, 'tabs');
+
+  // Variant 0 (Valide 100/100)
+  const report0 = app.getVariantValidation(0);
+  assert.equal(report0.status, 'valide');
+  assert.equal(report0.score, 100);
+  assert.match(rootEl.innerHTML, /data-svg-stage="variants"/);
+  assert.match(rootEl.innerHTML, /100\/100/);
+  assert.match(rootEl.innerHTML, /71\s*%/);
+  assert.match(rootEl.innerHTML, /Bureau placé sous la fenêtre/);
+  assert.match(rootEl.innerHTML, /Table basse volontairement espacée/);
+
+  // Switch to Variant 1 (Invalide, door_swing_collision, narrow_passage 20 cm)
+  app.selectVariant(1);
+  assert.equal(app.getState().project.active_variant_index, 1);
+  const report1 = app.getVariantValidation(1);
+  assert.equal(report1.status, 'invalide');
+  assert.ok(report1.score <= 49);
+  assert.match(rootEl.innerHTML, /Invalide/);
+  assert.match(rootEl.innerHTML, new RegExp(`${report1.score}/100`));
+  assert.match(rootEl.innerHTML, /20 cm/);
+  assert.match(rootEl.innerHTML, /data-action="highlight-issue" data-issue-index="0"/);
+  for (const item of report1.scoreBreakdown) {
+    assert.ok(rootEl.innerHTML.includes(String(item.delta)));
+  }
+
+  // Highlight issue 0 -> SVG shows data-highlighted="true"
+  app.highlightIssue(0);
+  assert.equal(app.getState().variantsView.highlightedIssueIndex, 0);
+  assert.match(app.getRenderedVariantSvg(), /data-issue-index="0"[^>]*data-highlighted="true"/);
+
+  // Toggle same issue again -> clears highlight
+  app.highlightIssue(0);
+  assert.equal(app.getState().variantsView.highlightedIssueIndex, null);
+  assert.doesNotMatch(app.getRenderedVariantSvg(), /data-highlighted="true"/);
+
+  // Switch to comparison mode -> renders synchronized renderComparisonSvg with clickable cards
+  app.setVariantDisplayMode('comparison');
+  assert.equal(app.getState().variantsView.displayMode, 'comparison');
+  assert.match(rootEl.innerHTML, /data-svg-stage="comparison"/);
+  const compSvg = app.getRenderedComparisonSvg();
+  assert.match(compSvg, /data-variant-count="2"/);
+  assert.match(compSvg, /data-variant-index="0"/);
+  assert.match(compSvg, /data-variant-index="1"/);
+
+  // Clicking a comparison card selects variant 0 and returns to tabs mode
+  const fakeCard = {
+    dataset: { variantIndex: '0' },
+    closest(sel) {
+      if (sel === '[data-action]') return null;
+      if (sel === '[data-variant-index]') return this;
+      return null;
+    },
+  };
+  app.destroy();
+
+  // Re-test with rich mock DOM supporting click delegation on [data-variant-index]
+  const listeners = new Map();
+  const richRoot = {
+    innerHTML: '',
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    querySelector() {
+      return null;
+    },
+    dispatchEvent(evt) {
+      for (const fn of [...(listeners.get(evt.type) || [])]) fn(evt);
+    },
+  };
+  const app2 = initApp(richRoot, createTestAdapters().adapters);
+  app2.setView('variants');
+  app2.selectVariant(1);
+  app2.setVariantDisplayMode('comparison');
+  richRoot.dispatchEvent({ type: 'click', target: fakeCard });
+  assert.equal(app2.getState().project.active_variant_index, 0);
+  assert.equal(app2.getState().variantsView.displayMode, 'tabs');
+
+  app2.destroy();
+});
+
+test('initApp Variants direct manipulation supports SVG drag with live revalidation, 1/5 cm + <=6 cm snap, keyboard arrows/R/Shift+R, quick inspector, and 50-step per-variant Undo/Redo', () => {
+  function makeVariantDomNode({ tag = 'div', dataset = {}, attrs = {}, parent = null, rect = null } = {}) {
+    const listeners = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      dataset,
+      value: '',
+      checked: false,
+      hidden: false,
+      innerHTML: '',
+      parentElement: parent,
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(evt) {
+        evt.target = evt.target || node;
+        evt.preventDefault = evt.preventDefault || (() => {});
+        for (const fn of [...(listeners.get(evt.type) || [])]) fn(evt);
+      },
+      getAttribute(name) {
+        return attrs[name] ?? null;
+      },
+      getBoundingClientRect() {
+        return rect || { left: 0, top: 0, width: 576, height: 496 };
+      },
+      closest(selector) {
+        let cur = node;
+        while (cur) {
+          if (selector === '[data-svg-stage="base"]' && cur.dataset?.svgStage === 'base') return cur;
+          if (selector === '[data-svg-stage="variants"]' && cur.dataset?.svgStage === 'variants') return cur;
+          if (selector === '[data-entity-kind]' && cur.dataset?.entityKind) return cur;
+          if (selector === '[data-entity-kind][data-entity-id]' && cur.dataset?.entityKind && cur.dataset?.entityId) return cur;
+          if (selector === '[data-action]' && cur.dataset?.action) return cur;
+          if (selector === '[data-variant-index]' && cur.dataset?.variantIndex !== undefined) return cur;
+          if (selector === 'svg' && cur.tagName === 'SVG') return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector() {
+        return null;
+      },
+    };
+    return node;
+  }
+
+  const rootEl = makeVariantDomNode({ tag: 'div' });
+  const stageEl = makeVariantDomNode({ tag: 'div', dataset: { svgStage: 'variants' }, parent: rootEl });
+  const svgEl = makeVariantDomNode({
+    tag: 'svg',
+    attrs: { viewBox: '-58 -58 576 496' },
+    rect: { left: 0, top: 0, width: 576, height: 496 },
+    parent: stageEl,
+  });
+  stageEl.querySelector = (sel) => (sel === 'svg' ? svgEl : null);
+  const fauteuilEl = makeVariantDomNode({
+    tag: 'g',
+    dataset: { entityKind: 'meuble', entityId: 'fauteuil' },
+    parent: svgEl,
+  });
+  const panelEl = makeVariantDomNode({ parent: rootEl });
+  const inspectorEl = makeVariantDomNode({ parent: rootEl });
+  const toolbarEl = makeVariantDomNode({ parent: rootEl });
+  const footerEl = makeVariantDomNode({ parent: rootEl });
+  const tabsEl = makeVariantDomNode({ parent: rootEl });
+
+  const regions = {
+    '[data-region="variant-stage"]': stageEl,
+    '[data-svg-stage="variants"] svg': svgEl,
+    '[data-region="variant-panel"]': panelEl,
+    '[data-region="variant-inspector-slot"]': inspectorEl,
+    '[data-region="variant-toolbar"]': toolbarEl,
+    '[data-region="variant-footer"]': footerEl,
+    '[data-region="variant-tabs"]': tabsEl,
+    '[data-region="nav"]': makeVariantDomNode({ parent: rootEl }),
+    '[data-region="feedback"]': makeVariantDomNode({ parent: rootEl }),
+    '[data-region="print-header"]': makeVariantDomNode({ parent: rootEl }),
+    '[data-region="variants-slot"]': makeVariantDomNode({ parent: rootEl }),
+    '[data-region="ai-slot"]': makeVariantDomNode({ parent: rootEl }),
+  };
+  rootEl.querySelector = (sel) => regions[sel] || null;
+
+  const harness = createTestAdapters();
+  const app = initApp(rootEl, harness.adapters);
+
+  app.setView('variants');
+  app.selectVariant(1); // Variante B: fauteuil at (20, 250) -> invalide
+  assert.equal(app.getVariantValidation(1).status, 'invalide');
+
+  // 1) DOM pointer drag fauteuil from (20, 250) to (4, 162) with snap enabled ->
+  // X=4 is <= 6 cm from west wall (0), so edge snap pulls X to 0!
+  // Moving fauteuil to (0, 162) fixes Variante B in real time -> status becomes 'valide' (100/100)
+  rootEl.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 58 + 30, clientY: 58 + 260, target: fauteuilEl });
+  assert.equal(app.getState().variantsView.selectedFurnitureId, 'fauteuil');
+  rootEl.dispatchEvent({ type: 'pointermove', clientX: 58 + 14, clientY: 58 + 172 }); // dx=-16 -> rawX=4 (snaps to 0), dy=-88 -> rawY=162
+  const liveMoved = app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil');
+  assert.equal(liveMoved.x, 0);
+  assert.equal(liveMoved.y, 162);
+  const fixedRep = app.getVariantValidation(1);
+  assert.equal(fixedRep.errorCount, 0);
+  assert.equal(fixedRep.status, 'avertissements');
+  assert.equal(fixedRep.score, 94);
+  rootEl.dispatchEvent({ type: 'pointerup', clientX: 58 + 14, clientY: 58 + 172 });
+  assert.equal(app.getState().variantsView.canUndo, true);
+
+  // Verify snap grid 5cm vs magnetic edge <= 6 cm on forbidden zone decoupe_l (x=340)
+  // Using startDrag/moveDrag directly with fauteuil (85x85): rawX=250 -> right edge 335 (5 cm from 340) -> snaps to 255!
+  app.startDrag('meuble', 'fauteuil', { x: 40, y: 200 });
+  app.moveDrag({ x: 290, y: 200 }); // dx=+250, rawX=250 -> snaps to 255 (255 + 85 = 340)
+  assert.equal(app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil').x, 255);
+  // Turn snap off -> exact integer rawX = 251
+  app.endDrag();
+  app.setSnapOptions({ enabled: false });
+  app.startDrag('meuble', 'fauteuil', { x: 260, y: 200 });
+  app.moveDrag({ x: 256, y: 200 }); // dx=-4 -> 255 - 4 = 251
+  assert.equal(app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil').x, 251);
+  app.endDrag();
+
+  // Undo back to (0, 162) then (20, 250)
+  app.undoVariant();
+  assert.equal(app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil').x, 255);
+  app.undoVariant();
+  assert.equal(app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil').x, 0);
+
+  // 2) Keyboard arrows (±1 cm and Shift ±5 cm), even when snap is ON
+  app.setSnapOptions({ enabled: true, gridStep: 5 });
+  app.selectVariantFurniture('fauteuil');
+  rootEl.dispatchEvent({ type: 'keydown', key: 'ArrowRight', shiftKey: false, target: rootEl });
+  assert.equal(app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil').x, 1);
+  rootEl.dispatchEvent({ type: 'keydown', key: 'ArrowRight', shiftKey: true, target: rootEl });
+  assert.equal(app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil').x, 6);
+  rootEl.dispatchEvent({ type: 'keydown', key: 'ArrowUp', shiftKey: true, target: rootEl });
+  assert.equal(app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil').y, 157);
+
+  // Typing inside an <input> must NOT move/rotate furniture
+  const textInput = makeVariantDomNode({ tag: 'input', parent: rootEl });
+  rootEl.dispatchEvent({ type: 'keydown', key: 'ArrowLeft', target: textInput });
+  assert.equal(app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil').x, 6);
+
+  // 3) Rotation R (next allowed) and Shift+R (force disallowed -> triggers invalid_rotation)
+  app.updateFurniture('fauteuil', { rotations: [0, 270] });
+  app.selectVariantFurniture('fauteuil');
+  // Current rot is 270; next allowed in [0, 270] is 0 -> face_avant becomes 'sud'
+  rootEl.dispatchEvent({ type: 'keydown', key: 'r', shiftKey: false, target: rootEl });
+  let rotated = app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil');
+  assert.equal(rotated.rotation, 0);
+  assert.equal(rotated.face_avant, 'sud');
+
+  // Shift+R forces 90 even though only [0, 270] are allowed -> invalid_rotation error!
+  rootEl.dispatchEvent({ type: 'keydown', key: 'R', shiftKey: true, target: rootEl });
+  rotated = app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil');
+  assert.equal(rotated.rotation, 90);
+  assert.equal(rotated.face_avant, 'ouest');
+  assert.ok(app.getVariantValidation(1).issues.some((i) => i.code === 'invalid_rotation' && i.furnitureId === 'fauteuil'));
+
+  // Quick inspector update + Ctrl+Z / Ctrl+Y
+  app.updateVariantPlacement('fauteuil', { x: 10, y: 162, rotation: 270 });
+  assert.equal(app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil').x, 10);
+  rootEl.dispatchEvent({ type: 'keydown', key: 'z', ctrlKey: true, target: rootEl });
+  assert.equal(app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil').rotation, 90);
+  rootEl.dispatchEvent({ type: 'keydown', key: 'y', ctrlKey: true, target: rootEl });
+  assert.equal(app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil').x, 10);
+
+  // 4) Per-variant Undo history capped at 50 steps & independent across variants
+  app.selectVariant(0);
+  for (let step = 1; step <= 55; step += 1) {
+    app.moveVariantFurniture('canape', step, 0, { snap: false });
+  }
+  let undoCount = 0;
+  while (app.getState().variantsView.canUndo) {
+    app.undoVariant();
+    undoCount += 1;
+  }
+  assert.equal(undoCount, 50);
+  assert.equal(app.getState().project.variantes[0].placements.find((p) => p.id === 'canape').x, 5);
+
+  // Variant 1 still has its own independent Undo stack!
+  app.selectVariant(1);
+  assert.equal(app.getState().variantsView.canUndo, true);
+
+  // Reset to AI snapshot can also be undone!
+  app.resetVariantToSnapshot(1);
+  assert.equal(app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil').x, 20);
+  app.undoVariant();
+  assert.equal(app.getState().project.variantes[1].placements.find((p) => p.id === 'fauteuil').x, 10);
+
+  app.destroy();
+});
+
+test('initApp supports Ø 70/90 cm passage gauge collision & drag, 2-point ruler tool, double AI prompt loops with manual edits, and SVG/PNG/Print exports', async () => {
+  const vm = await import('node:vm');
+  const { buildRoomSpec } = await import('../scripts/build.mjs');
+
+  function makeDomNode({ tag = 'div', dataset = {}, attrs = {}, parent = null, rect = null } = {}) {
+    const listeners = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      dataset,
+      value: '',
+      checked: false,
+      hidden: false,
+      innerHTML: '',
+      parentElement: parent,
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(evt) {
+        evt.target = evt.target || node;
+        evt.preventDefault = evt.preventDefault || (() => {});
+        for (const fn of [...(listeners.get(evt.type) || [])]) fn(evt);
+      },
+      getAttribute(name) {
+        return attrs[name] ?? null;
+      },
+      getBoundingClientRect() {
+        return rect || { left: 0, top: 0, width: 576, height: 496 };
+      },
+      closest(selector) {
+        let cur = node;
+        while (cur) {
+          if (selector === '[data-svg-stage="variants"]' && cur.dataset?.svgStage === 'variants') return cur;
+          if (selector === '[data-entity-kind]' && cur.dataset?.entityKind) return cur;
+          if (selector === '[data-action]' && cur.dataset?.action) return cur;
+          if (selector === 'svg' && cur.tagName === 'SVG') return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector() {
+        return null;
+      },
+    };
+    return node;
+  }
+
+  const rootEl = makeDomNode({ tag: 'div' });
+  const stageEl = makeDomNode({ tag: 'div', dataset: { svgStage: 'variants' }, parent: rootEl });
+  const svgEl = makeDomNode({
+    tag: 'svg',
+    attrs: { viewBox: '-58 -58 576 496' },
+    rect: { left: 0, top: 0, width: 576, height: 496 },
+    parent: stageEl,
+  });
+  stageEl.querySelector = (sel) => (sel === 'svg' ? svgEl : null);
+  const gaugeEl = makeDomNode({ tag: 'g', dataset: { entityKind: 'gauge' }, parent: svgEl });
+
+  const regions = {
+    '[data-region="variant-stage"]': stageEl,
+    '[data-svg-stage="variants"] svg': svgEl,
+    '[data-region="variant-toolbar"]': makeDomNode({ parent: rootEl }),
+    '[data-region="variant-footer"]': makeDomNode({ parent: rootEl }),
+    '[data-region="variant-validation"]': makeDomNode({ parent: rootEl }),
+    '[data-region="variant-inspector"]': makeDomNode({ parent: rootEl }),
+    '[data-region="variant-relance"]': makeDomNode({ parent: rootEl }),
+    '[data-region="variant-tabs"]': makeDomNode({ parent: rootEl }),
+    '[data-region="feedback"]': makeDomNode({ parent: rootEl }),
+    '[data-region="variants-slot"]': makeDomNode({ parent: rootEl }),
+    '[data-region="ai-slot"]': makeDomNode({ parent: rootEl }),
+    '[data-region="nav"]': makeDomNode({ parent: rootEl }),
+    '[data-region="print-header"]': makeDomNode({ parent: rootEl }),
+  };
+  rootEl.querySelector = (sel) => regions[sel] || null;
+
+  const fakePngBlob = new Blob(['png-bytes'], { type: 'image/png' });
+  const rasterCalls = [];
+  const harness = createTestAdapters();
+  harness.adapters.rasterizeSvg = async (svgStr, scale) => {
+    rasterCalls.push({ svgStr, scale });
+    return fakePngBlob;
+  };
+
+  const app = initApp(rootEl, harness.adapters);
+  app.setView('variants');
+  app.selectVariant(0); // Variante A
+
+  // 1) Passage gauge Ø 70 / 90 cm: open corridor over tapis (au_sol: true) is clear at (125, 195),
+  // whereas overlapping solid canape at (50, 50) turns collides=true!
+  app.setGaugeOptions({ enabled: true, diameter: 70, x: 125, y: 195 });
+  assert.equal(app.getState().layers.gauge, true);
+  assert.equal(app.getState().variantsView.gauge.diameter, 70);
+  assert.equal(app.getState().variantsView.gauge.collides, false);
+  assert.match(app.getRenderedVariantSvg(), /data-entity-kind="gauge" data-diameter="70" data-collides="false"/);
+
+  // Switch to Ø 90 cm at same (125, 195): table_basse starts at x=160 (dist 35 < 45) -> collides=true!
+  app.setGaugeOptions({ diameter: 90 });
+  assert.equal(app.getState().variantsView.gauge.diameter, 90);
+  assert.equal(app.getState().variantsView.gauge.collides, true);
+  assert.match(app.getRenderedVariantSvg(), /data-entity-kind="gauge" data-diameter="90" data-collides="true"/);
+
+  // Drag gauge via DOM pointer events into open area (130, 265) -> clears fauteuil/table_basse/bureau (collides=false)
+  rootEl.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 58 + 125, clientY: 58 + 195, target: gaugeEl });
+  rootEl.dispatchEvent({ type: 'pointermove', clientX: 58 + 130, clientY: 58 + 265 });
+  rootEl.dispatchEvent({ type: 'pointerup', clientX: 58 + 130, clientY: 58 + 265 });
+  assert.equal(app.getState().variantsView.gauge.x, 130);
+  assert.equal(app.getState().variantsView.gauge.y, 265);
+  assert.equal(app.getState().variantsView.gauge.collides, false);
+
+  // 2) 2-point ruler tool via DOM pointer drag (from (100, 100) to (180, 160) -> dist 100 cm)
+  app.setRulerActive(true);
+  assert.equal(app.getState().variantsView.rulerActive, true);
+  rootEl.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 58 + 100, clientY: 58 + 100, target: svgEl });
+  rootEl.dispatchEvent({ type: 'pointermove', clientX: 58 + 180, clientY: 58 + 160 });
+  rootEl.dispatchEvent({ type: 'pointerup', clientX: 58 + 180, clientY: 58 + 160 });
+  assert.deepEqual(app.getState().variantsView.ruler, { x1: 100, y1: 100, x2: 180, y2: 160 });
+  const svgWithRuler = app.getRenderedVariantSvg();
+  assert.match(svgWithRuler, /data-entity-kind="ruler"/);
+  assert.match(svgWithRuler, /100 cm/);
+  app.clearRuler();
+  assert.equal(app.getState().variantsView.ruler, null);
+
+  // 3) Double AI prompt loop after manual edit on Variant 1
+  app.selectVariant(1);
+  app.moveVariantFurniture('fauteuil', 25, 255, { snap: false });
+  const corrRes = await app.copyCorrectionPrompt();
+  assert.equal(corrRes.ok, true);
+  assert.match(harness.clipboardWrites.at(-1), /\[BLOQUANT\]/);
+  assert.match(harness.clipboardWrites.at(-1), /"x": 25/);
+  assert.match(harness.clipboardWrites.at(-1), /"y": 255/);
+
+  app.setRefinementInstruction('Garde le canapé en haut et libère 90 cm devant la porte');
+  const refRes = await app.copyRefinementPrompt();
+  assert.equal(refRes.ok, true);
+  assert.match(harness.clipboardWrites.at(-1), /Garde le canapé en haut et libère 90 cm devant la porte/);
+  assert.match(harness.clipboardWrites.at(-1), /"x": 25/);
+
+  // 4) Exports: active variant SVG/PNG, comparison SVG/PNG, and Print A4
+  app.selectVariantFurniture('fauteuil');
+  const varSvg = app.exportVariantSvg();
+  assert.match(varSvg, /^<svg\b/);
+  assert.doesNotMatch(varSvg, /data-selected="true"/);
+  assert.match(harness.downloads.at(-1).filename, /\.svg$/);
+
+  const varPng = await app.exportVariantPng();
+  assert.equal(varPng, fakePngBlob);
+  assert.equal(rasterCalls.at(-1).scale, 2);
+  assert.match(harness.downloads.at(-1).filename, /\.png$/);
+
+  const compSvg = app.exportComparisonSvg();
+  assert.match(compSvg, /data-variant-count="2"/);
+  assert.match(harness.downloads.at(-1).filename, /-comparatif\.svg$/);
+
+  const compPng = await app.exportComparisonPng();
+  assert.equal(compPng, fakePngBlob);
+  assert.match(harness.downloads.at(-1).filename, /-comparatif\.png$/);
+
+  const printBtn = makeDomNode({ tag: 'button', dataset: { action: 'print-plan' }, parent: rootEl });
+  rootEl.dispatchEvent({ type: 'click', target: printBtn });
+  assert.equal(harness.getPrintCount(), 1);
+
+  app.destroy();
+
+  // 5) Rebuild and verify single-file roomspec.html boots and renders AI & Variants cleanly
+  const built = buildRoomSpec({ write: true });
+  assert.doesNotThrow(() => new Function(built.js));
+  const vmRoot = { innerHTML: '' };
+  const lsMap = new Map();
+  const sandbox = {
+    window: {
+      localStorage: {
+        getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+        setItem: (k, v) => lsMap.set(k, String(v)),
+        removeItem: (k) => lsMap.delete(k),
+      },
+    },
+    document: {
+      readyState: 'complete',
+      addEventListener() {},
+      removeEventListener() {},
+      getElementById: (id) => (id === 'roomspec-app' ? vmRoot : null),
+    },
+    setTimeout,
+    Blob,
+    URL,
+    JSON,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Map,
+    Set,
+    WeakSet,
+    Date,
+    Promise,
+    Error,
+    RegExp,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(built.js, sandbox);
+  assert.match(vmRoot.innerHTML, /Copier le paquet IA/);
+  assert.match(vmRoot.innerHTML, /Copier relance corrections/);
+  assert.match(vmRoot.innerHTML, /Côte à côte/);
+});
 
